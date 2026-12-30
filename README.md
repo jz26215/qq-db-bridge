@@ -18,6 +18,8 @@ It is **not** a deployable bot. It is an architecture plus three implementation 
 
 > This repository intentionally contains **no key-extraction tooling** and no personal data.
 > It documents how to read and send *once you already have* a local store and its key.
+>
+> **Update:** A complete, privacy-sanitized production reference implementation (multi-tier routing, inotify bridge daemon, persistent sessions, frequency-based memory deepening, `/undo` rollback, physical group sandboxing, private sticker isolation, and a quiet local-LLM breaking-news radar) is now included under [`qq-agy-router/`](qq-agy-router/README.md), along with 38 battle-tested engineering pitfalls and ADRs.
 
 ---
 

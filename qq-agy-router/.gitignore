@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.env
+*.log
+*.key
+state/*
+!state/private_profile_card.example.txt
+backups/
+stickers/
+stickers_private/
+persona_ref/
+start_qq_agent.ps1
+启动QQ猫娘助手.cmd
+*.lnk
