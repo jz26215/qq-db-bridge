@@ -19,13 +19,14 @@ from pathlib import Path
 
 
 _FORBIDDEN_PROMPT_PATH_RE = re.compile(
-    r"(?:^|[\s\"'`(=])~[\\/]"
-    r"|(?:^|[\s\"'`(=])\.\.(?:[\\/])|[\\/]\.\.(?:[\\/]|$)"
+    r"\\"
+    r"|~[\\/]"
+    r"|\.\.[\\/]|[\\/]\.\.(?:[\\/]|$)"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[^\s\"'`\)\]>]*(?:[\\/]|\.[A-Za-z0-9]{2,5}\b)"
+    r"|(?:^|[\s\"'`(=:,：\[（])/(?!\s)[^\s\"'`\)\]>]+(?:[\\/][^\s\"'`\)\]>]*|\.[A-Za-z0-9]{2,5}\b)"
     r"|%[A-Za-z_][A-Za-z0-9_]*%"
     r"|\$(?:HOME|USERPROFILE|env:)"
-    r"|\\\\[^\s\"'`\)\]>]+"
-    r"|file:///(?![A-Za-z]:[\\/])[^\s\"'`\)\]>]+"
-    r"|/(?:etc|root|data|home|users|var|tmp|proc)/[^\s\"'`\)\]>]*",
+    r"|file:///",
     flags=re.IGNORECASE,
 )
 _WIN_OR_FILE_URI_RE = re.compile(
@@ -50,18 +51,25 @@ def _iter_strings(obj) -> list[str]:
 
 
 def _find_disallowed_prompt_path(args: dict, allowed: set[str]) -> str | None:
-    """检查 image-generator 参数（含 Prompt）是否夹带非白名单本地文件路径、相对穿越或家目录/环境变量路径。"""
+    """检查 image-generator 参数（含 Prompt）是否夹带非白名单本地路径、根相对/盘符相对路径或环境变量路径。"""
     for txt in _iter_strings(args):
         if not txt:
             continue
-        m_forb = _FORBIDDEN_PROMPT_PATH_RE.search(txt)
-        if m_forb:
-            return m_forb.group(0).strip()
+        allowed_spans: list[tuple[int, int]] = []
         for m in _WIN_OR_FILE_URI_RE.finditer(txt):
             raw_p = (m.group(1) or m.group(2) or "").strip()
             raw_p = raw_p.rstrip("`'\",;)]}。，；！？、")
             if raw_p and _norm_path(raw_p) not in allowed:
                 return raw_p
+            if raw_p:
+                allowed_spans.append((m.start(), m.end()))
+        # 将已精确通过白名单校验的绝对路径从副本中抹除后，再对剩余文本施加无条件严格路径拦截
+        masked_txt = txt
+        for s_idx, e_idx in reversed(allowed_spans):
+            masked_txt = masked_txt[:s_idx] + " " + masked_txt[e_idx:]
+        m_forb = _FORBIDDEN_PROMPT_PATH_RE.search(masked_txt)
+        if m_forb:
+            return m_forb.group(0).strip()
     return None
 
 
@@ -103,8 +111,13 @@ def main() -> None:
     except Exception:
         _deny("Sandbox gate: malformed hook payload.")
         return
+    if not isinstance(payload, dict):
+        _deny("Sandbox gate: non-object hook payload.")
+        return
 
-    tool_call = payload.get("toolCall") or {}
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, dict):
+        tool_call = {}
     tool_name = str(tool_call.get("name") or "").strip().lower()
     args = tool_call.get("args") or {}
     if not isinstance(args, dict):
@@ -165,4 +178,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        _deny(f"Sandbox gate fail-closed on unexpected error: {exc}")

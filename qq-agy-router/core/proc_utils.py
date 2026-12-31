@@ -47,10 +47,11 @@ def run_proc_with_tree_kill(
     cwd: str | None = None,
     env: dict[str, str] | None = None,
     timeout_sec: float = 120.0,
+    stdin_text: str | None = None,
 ) -> tuple[int, str, str, bool]:
     """
     统一外部进程执行器：使用 Popen + 后台排空管道，超时或孙进程占住管道时按进程树彻底强杀，
-    杜绝 Windows subprocess.run 因孙进程继承管道句柄导致的挂死。
+    杜绝 Windows subprocess.run 因孙进程继承管道句柄导致的挂死；支持通过 stdin_text 喂入超长 prompt。
     返回 (returncode, stdout, stderr, timed_out)。
     """
     cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -58,7 +59,7 @@ def run_proc_with_tree_kill(
         cmd,
         cwd=cwd,
         env=env,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -66,6 +67,20 @@ def run_proc_with_tree_kill(
         errors="replace",
         creationflags=cflags,
     )
+    if stdin_text is not None and proc.stdin is not None:
+        def _feed_stdin(pipe: Any, payload: str) -> None:
+            try:
+                pipe.write(payload)
+                pipe.flush()
+            except Exception:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_feed_stdin, args=(proc.stdin, stdin_text), daemon=True).start()
     out_chunks: list[str] = []
     err_chunks: list[str] = []
 

@@ -28,7 +28,7 @@ from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import PP_ALIGN
 from pptx.util import Inches as PptxInches, Pt as PptxPt
 
-from core.agy_runner import extract_json_object, run_agy as _run_agy
+from core.agy_runner import extract_json_object, resolve_model_effort, run_agy as _run_agy
 from policy import safety_guard
 
 DOCS_DIR = Path(__file__).resolve().parent.parent / "state" / "generated_docs"
@@ -321,6 +321,7 @@ def generate_sandboxed_document(
         return None, f"这个主题触发了 QQ 安全风控（{reason}），本猫娘不能帮你做这份文档喵~"
 
     model = os.environ.get("AGY_DOC_MODEL", "gemini-4-neon-medium")
+    effort = resolve_model_effort(model, "AGY_DOC_EFFORT", "")
     schema = PPT_SCHEMA if dtype == "pptx" else DOCX_SCHEMA
     kind_cn = "演示文稿 PPT（6~9页左右，逻辑清晰、重点突出）" if dtype == "pptx" else "结构清晰的 Word 文档（包含完整分节正文与要点）"
 
@@ -337,7 +338,7 @@ def generate_sandboxed_document(
     ok, raw = _run_agy(
         prompt=prompt,
         model=model,
-        effort="medium",
+        effort=effort,
         workdir=workdir,
         timeout_sec=120,
         json_schema=schema,

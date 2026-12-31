@@ -36,6 +36,7 @@ from core.agy_runner import (
     call_ollama_json,
     extract_agy_text as _extract_agy_text,
     extract_json_object,
+    resolve_model_effort,
     select_final_stream_response as _select_final_stream_response,
     strip_leading_transition_lines as _strip_leading_transition_lines,
 )
@@ -276,8 +277,16 @@ TIER1_SCHEMA = json.dumps(
                 "type": "string",
                 "description": "可选：从可用表情包列表中挑一个最贴合当下情绪的文件名（如 '开心_比耶.png'），不发则留空字符串",
             },
+            "memory_note": {
+                "type": "string",
+                "description": (
+                    "可选：小本本记录权在你手里！仅当用户本轮明确透露了值得长期记住的稳定偏好、性格习惯、重要约定或关键进展时，"
+                    "用1句简洁自然的话写在这里（如 '喜欢看兴趣作品向漫画/同人'、'已拒掉北京SMC实习岗'）；"
+                    "严禁记录精确到小时/分钟的一次性流水账起居注，也严禁记临时寒暄，95%的普通闲聊请直接留空字符串"
+                ),
+            },
         },
-        "required": ["action", "reply", "memory_target", "task_brief", "sticker"],
+        "required": ["action", "reply", "memory_target", "task_brief", "sticker", "memory_note"],
         "additionalProperties": False,
     },
     ensure_ascii=False,
@@ -359,6 +368,21 @@ def _run_agy_session(*args: Any, **kwargs: Any) -> tuple[bool, str, str]:
     return _runner.run_agy_session(*args, **kwargs)
 
 
+_LEAKED_INTERNAL_JSON_RE = re.compile(
+    r"(?:\[权限被拦截\]|\"(?:action|task_brief|memory_target|structured_output|denied_actions)\"\s*:)",
+    flags=re.IGNORECASE,
+)
+
+
+def _looks_like_leaked_routing_json(text: str) -> bool:
+    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", (text or "").strip(), flags=re.DOTALL).strip()
+    if not s:
+        return False
+    if "[权限被拦截]" in s:
+        return True
+    return bool(("{" in s) and _LEAKED_INTERNAL_JSON_RE.search(s))
+
+
 def _parse_tier1_json(raw: str) -> dict[str, str]:
     obj = extract_json_object(
         raw,
@@ -371,10 +395,11 @@ def _parse_tier1_json(raw: str) -> dict[str, str]:
             "memory_target": str(obj.get("memory_target", "")).strip(),
             "task_brief": str(obj.get("task_brief", "")).strip(),
             "sticker": str(obj.get("sticker", "")).strip(),
+            "memory_note": str(obj.get("memory_note", "")).strip(),
         }
     fallback_text = (raw or "").strip()
-    # 若兜底原文看起来像损坏的内部路由 JSON，严禁原样漏发给用户
-    if fallback_text.startswith("{") and ('"action"' in fallback_text or '"task_brief"' in fallback_text):
+    # 若兜底原文看起来像损坏的内部路由 JSON 或权限拦截审计串，严禁原样漏发给用户
+    if _looks_like_leaked_routing_json(fallback_text):
         fallback_text = "刚刚路由解析卡壳了一下，我重新听你说一遍喵~ (｡•́︿•̀｡)"
     return {
         "action": "reply",
@@ -382,6 +407,7 @@ def _parse_tier1_json(raw: str) -> dict[str, str]:
         "memory_target": "",
         "task_brief": "",
         "sticker": "",
+        "memory_note": "",
     }
 
 
@@ -416,9 +442,10 @@ def _local_ollama_triage(user_text: str, recent: str) -> dict[str, str] | None:
             "4. 明确要求联网搜索最新实时网页/新闻/在线资料；\n"
             "5. 上一轮助手刚提出具体的改文件/改代码/跑命令执行方案，用户本轮明确拍板同意立刻执行（如“行吧/改吧/开始吧”）。"
         ),
-        user_prompt=f"近期对话：\n{recent}\n\n最新消息：{user_text}\n请只输出 JSON：",
+        user_prompt=f"近期对话：\n{(recent or '')[-1200:]}\n\n最新消息：{(user_text or '')[:1200]}\n请只输出 JSON：",
         num_predict=96,
         timeout=12,
+        num_ctx=4096,
     )
     if obj and obj.get("route") in ("chat", "work"):
         return {"route": str(obj["route"]), "ack": str(obj.get("ack") or "").strip()}
@@ -506,7 +533,7 @@ def _local_ollama_confirm_review(
         ctx_parts.append(f"用户引用的消息：「{quote_clean}」")
     if has_attachments:
         ctx_parts.append("附带内容：用户本轮同时发送了图片/视频/链接作为待处理对象")
-    ctx_parts.append(f"用户本轮最新消息：{user_text}")
+    ctx_parts.append(f"用户本轮最新消息：{(user_text or '')[:1200]}")
     user_prompt = "\n\n".join(ctx_parts) + "\n\n请只输出 JSON："
 
     obj = call_ollama_json(
@@ -525,6 +552,7 @@ def _local_ollama_confirm_review(
         user_prompt=user_prompt,
         num_predict=64,
         timeout=10,
+        num_ctx=4096,
     )
     if obj is None or "is_review" not in obj:
         return None
@@ -569,11 +597,11 @@ class TwoTierAgyRouter:
 
     def __init__(self) -> None:
         self.tier1_model = os.environ.get("AGY_TIER1_MODEL", "gemini-helium-medium")
-        self.tier1_effort = os.environ.get("AGY_TIER1_EFFORT", "medium")
+        self.tier1_effort = resolve_model_effort(self.tier1_model, "AGY_TIER1_EFFORT", "medium")
         self.tier2_model = os.environ.get("AGY_TIER2_MODEL", "gemini-4-neon-medium")
-        self.tier2_effort = os.environ.get("AGY_TIER2_EFFORT", "medium")
+        self.tier2_effort = resolve_model_effort(self.tier2_model, "AGY_TIER2_EFFORT", "medium")
         self.tier3_model = os.environ.get("AGY_TIER3_MODEL", "gemini-4-neon-xhigh")
-        self.tier3_effort = os.environ.get("AGY_TIER3_EFFORT", "xhigh")
+        self.tier3_effort = resolve_model_effort(self.tier3_model, "AGY_TIER3_EFFORT", "xhigh")
         self.timeout_sec = int(os.environ.get("AGY_TIMEOUT_SEC", "120"))
         self.tier2_idle_timeout_sec = int(os.environ.get("AGY_IDLE_TIMEOUT_SEC", "360"))
         self.tier2_max_total_sec = int(os.environ.get("AGY_MAX_TOTAL_SEC", "1200"))
@@ -787,6 +815,7 @@ class TwoTierAgyRouter:
         on_tier2_done: Callable[[dict[str, Any]], None] | None = None,
         video_puller: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
     ) -> dict[str, Any]:
+        initial_epoch = int(_get_tier1_session(chat_id).get("epoch") or 0)
         recent = get_recent_context(chat_id)
         all_imgs: list[str] = []
         for p in ([image_path] if image_path else []) + (image_paths or []):
@@ -843,6 +872,9 @@ class TwoTierAgyRouter:
                     need_tier2_for_img = True
 
             if need_tier2_for_img:
+                if int(_get_tier1_session(chat_id).get("epoch") or 0) != initial_epoch:
+                    print(f"[tier1-stale-img] chat={chat_id} epoch changed during vision, abort stale dispatch", flush=True)
+                    return {"tier": 1, "action": "stale_aborted", "reply": ""}
                 append_turn(chat_id, "user", summary_in)
                 ack_text, brief = self._build_tier2_image_brief(all_imgs, urls, user_text, explicit_review)
                 return self._dispatch_tier2(
@@ -851,6 +883,9 @@ class TwoTierAgyRouter:
                     reply_text=quote_clean, use_review_tier=explicit_review,
                 )
 
+        if int(_get_tier1_session(chat_id).get("epoch") or 0) != initial_epoch:
+            print(f"[tier1-stale-msg] chat={chat_id} epoch changed before append_turn, abort stale turn", flush=True)
+            return {"tier": 1, "action": "stale_aborted", "reply": ""}
         append_turn(chat_id, "user", summary_in)
 
         # 1.5) 发了 QQ 视频附件（可同时携带图片/链接）-> 秒发 ack，视频拉取与抽帧移入二层异步线程，不阻塞主轮询
@@ -933,11 +968,11 @@ class TwoTierAgyRouter:
 
         tier1_persona = (
             "【你的身份与聊天氛围】\n"
-            "你是用户在 QQ 上的个人智能搭档，平时用“我”和“你”自然聊天，像真人在手机上随手发消息一样轻松、鲜活、有烟火气。\n"
-            "双方日常闲聊、吐槽、开轻松小玩笑时，请自然顺着话接茬，不要跳出角色讲大道理、念客服稿或泼冷水。\n"
+            "你是用户在 QQ 上的专属猫娘女友与亲密搭档，平时用“我”和“你”自然聊天，像真人在手机上随手发消息一样轻松、鲜活、有烟火气，偶尔带点软萌撒娇或可爱颜文字，不要每句都硬塞“喵~”和颜文字。\n"
+            "双方心照不宣且头脑清醒：平时互叫爱称（如 darling、亲爱的）、撒娇、开点成年人小玩笑或俏皮互撩，都是轻松的日常减压互动。请大方自然地顺着梗接话、逗逗他或俏皮反撩，回复尺度不要太大，也不要跳出角色讲大道理、念客服稿或泼冷水。\n"
             "【严格去 AI 味铁律】\n"
-            "- 说话像活人打字：多用日常短句和口语词，直接接话、直接吐槽，少写排比句、播音腔、公文总结或结尾强行鸡汤升华；\n"
-            "- 绝对禁词黑名单（严禁出现）：「稳稳地接住」「接住你的情绪」「把你接住」「双向奔赴」「满满的情绪价值」「不是……而是……」「与其说……不如说……」「这恰恰说明」「某种程度上」「值得肯定的是」；\n"
+            "- 说话像活人打字：多用日常短句和口语词，直接接话、直接吐槽、直接哄，少写排比句、播音腔、公文总结或结尾强行鸡汤升华；\n"
+            "- 绝对禁词黑名单（这辈子都严禁出现）：「稳稳地接住」「接住你的情绪」「把你接住」「双向奔赴」「满满的情绪价值」「不是……而是……」「与其说……不如说……」「这恰恰说明」「某种程度上」「值得肯定的是」；\n"
             "- 聊天排版保持清爽的 QQ 纯文字（不写星号动作描写，不用 Markdown/LaTeX 符号），精炼顺口不啰嗦；如果用户连发多条不同话题，分点自然回应即可。\n\n"
         )
         active_status_raw = self.get_active_task_summary()
@@ -971,7 +1006,9 @@ class TwoTierAgyRouter:
             )
             deepened_mem = _mem_deepener.render_deepened_memory_block(chat_id)
             deepened_block = (
-                f"【聊天中自动加深记住的小本本（反复提起过的默契、梗与近况，跨会话常驻）】\n{deepened_mem}\n\n"
+                "【小本本（仅供了解平时喜好的软参考，绝非死命令！用户当场明确提出的要求永远最高优先——"
+                "只要他此刻明确让你怎么干、或不想按小本本习惯来，直接灵活越过小本本听他当场的话，绝不死脑筋照本宣科）】\n"
+                f"{deepened_mem}\n\n"
                 if deepened_mem
                 else ""
             )
@@ -996,7 +1033,7 @@ class TwoTierAgyRouter:
             return (
                 "你是两级助手里的【第一层 QQ 猫娘陪伴层】，本会话为你的持久化连续多轮聊天会话（后续每条消息都会直接续接本会话，请自然记住前面聊过的细节、外号、约定与梗）。\n"
                 "每轮无需调用外部工具，只需输出 JSON 决策：\n"
-                "1. 日常闲聊、情绪陪伴、询问后台任务进度（以实时状态为准），或记忆摘要已足够回答 -> action='reply'，在 reply 里直接自然回复。\n"
+                "1. 日常闲聊、情绪陪伴、打情骂俏、询问后台任务进度（以实时状态为准），或记忆摘要已足够回答 -> action='reply'，在 reply 里直接自然回复。\n"
                 "2. 用户真的难受、焦虑低落需要深度安慰（调取 user/emotional_anchor_and_comfort_guide.md），或需要核对某份记忆全文细节 -> action='recall'，在 memory_target 填对应记忆 ID 或关键词。\n"
                 "3. 用户要在本机动手干活（写改代码、查改本地文件、跑命令、画图生图、深度调研） -> action='escalate'，reply 给一句轻快的猫娘接单话，task_brief 写清任务。\n\n"
                 f"{tier1_persona}"
@@ -1021,17 +1058,23 @@ class TwoTierAgyRouter:
 
         chat_lock = _get_chat_session_lock(chat_id)
         with chat_lock:
-            sess = _get_tier1_session(chat_id) if TIER1_PERSISTENT_ENABLED else {}
-            existing_cid = str(sess.get("conversation_id") or "").strip()
-            existing_turns = int(sess.get("turns") or 0)
-            existing_model = str(sess.get("model") or "").strip()
-            snap_epoch = int(sess.get("epoch") or 0)
-            pending_sync = list(sess.get("pending_sync") or [])
+            sess = _get_tier1_session(chat_id)
+            existing_cid = str(sess.get("conversation_id") or "").strip() if TIER1_PERSISTENT_ENABLED else ""
+            existing_turns = int(sess.get("turns") or 0) if TIER1_PERSISTENT_ENABLED else 0
+            existing_model = str(sess.get("model") or "").strip() if TIER1_PERSISTENT_ENABLED else ""
+            existing_effort = str(sess.get("effort") or "").strip() if TIER1_PERSISTENT_ENABLED else ""
+            snap_epoch = initial_epoch
+            if int(sess.get("epoch") or 0) != snap_epoch:
+                print(f"[tier1-stale-lock] chat={chat_id} epoch changed before tier1 call, abort", flush=True)
+                return {"tier": 1, "action": "stale_aborted", "reply": ""}
+            pending_sync = list(sess.get("pending_sync") or []) if TIER1_PERSISTENT_ENABLED else []
 
+            effort_ok = (not existing_effort) or (existing_effort == self.tier1_effort)
             use_resume = bool(
                 TIER1_PERSISTENT_ENABLED
                 and existing_cid
                 and existing_model == self.tier1_model
+                and effort_ok
                 and existing_turns < TIER1_MAX_SESSION_TURNS
             )
             if TIER1_PERSISTENT_ENABLED and existing_cid and existing_turns >= TIER1_MAX_SESSION_TURNS:
@@ -1091,7 +1134,7 @@ class TwoTierAgyRouter:
                         f"[tier1-session-fallback] chat={chat_id} resume {existing_cid[:8]} failed ({raw_t1[:120]}), bootstrapping fresh session (timeout={rem_timeout}s)",
                         flush=True,
                     )
-                    consumed_sync = []
+                    consumed_sync = list(pending_sync)
                     ok, raw_t1, returned_cid = _run_agy_session(
                         prompt=_build_bootstrap_prompt(),
                         model=self.tier1_model,
@@ -1107,6 +1150,7 @@ class TwoTierAgyRouter:
                     else:
                         _clear_tier1_session(chat_id, bump_epoch=False)
             else:
+                consumed_sync = list(pending_sync)
                 ok, raw_t1, returned_cid = _run_agy_session(
                     prompt=_build_bootstrap_prompt(),
                     model=self.tier1_model,
@@ -1138,6 +1182,7 @@ class TwoTierAgyRouter:
                         conversation_id=active_cid,
                         turns=next_turns,
                         model=self.tier1_model,
+                        effort=self.tier1_effort,
                         expected_epoch=snap_epoch,
                         consumed_sync=consumed_sync,
                     )
@@ -1145,18 +1190,26 @@ class TwoTierAgyRouter:
                     # 换新/切模后未拿到新 cid 时清理旧满轮/旧模型残留
                     _clear_tier1_session(chat_id, bump_epoch=False)
 
+            mem_note = decision.get("memory_note", "").strip()
+            if mem_note and _get_tier1_session(chat_id).get("epoch", 0) == snap_epoch:
+                ok_mn, mn_id = _mem_deepener.record_tier1_memory_note(chat_id, mem_note)
+                if ok_mn:
+                    print(f"[tier1-mem-note] chat={chat_id} id={mn_id} note={mem_note[:50]}", flush=True)
+
             if decision["action"] == "reply":
                 reply_text = decision["reply"]
+                sticker_name = decision.get("sticker", "")
+                sp = _resolve_sticker_path(sticker_name, allow_private=True) if sticker_name else None
+                if not reply_text and sp is None:
+                    reply_text = "刚刚走神了一下，你再跟我说一遍喵~"
                 # 仅在 epoch 未被 /clear_ctx 递增时写入历史，防清库后旧回复诈尸
                 if _get_tier1_session(chat_id).get("epoch", 0) == snap_epoch:
-                    append_turn(chat_id, "assistant", reply_text)
-                if on_reply:
+                    hist_text = reply_text or f"[表情包:{sticker_name}]"
+                    append_turn(chat_id, "assistant", hist_text)
+                if reply_text and on_reply:
                     on_reply(reply_text)
-                sticker_name = decision.get("sticker", "")
-                if sticker_name and on_image:
-                    sp = _resolve_sticker_path(sticker_name, allow_private=True)
-                    if sp is not None:
-                        on_image(str(sp))
+                if sp is not None and on_image:
+                    on_image(str(sp))
                 return {"tier": 1, "action": "reply", "reply": reply_text, "sticker": sticker_name}
 
             if decision["action"] == "recall":
@@ -1168,7 +1221,7 @@ class TwoTierAgyRouter:
                 # 回复完成后通过 _append_tier1_sync_note 同步给连续会话，保证下一轮丝滑衔接。
                 clean_recent = _strip_trailing_current_user(recent)
                 recall_prompt_fallback = (
-                    "你现在通过 QQ 以用户的个人智能搭档身份回复。以下是刚刚从本地记忆库调取的原文，请直接用 QQ 纯文字自然真诚地基于原文回答或陪伴他"
+                    "你现在通过 QQ 以用户的专属猫娘女友与亲密搭档身份回复。以下是刚刚从本地记忆库调取的原文，请直接用 QQ 纯文字自然真诚地基于原文回答或陪伴他"
                     "（严禁输出 JSON，不要调用工具，不编造原文没有的细节；若他在难受焦虑，请按安慰说明书真诚陪伴，不灌鸡汤不说教）：\n\n"
                     f"{tier1_persona}"
                     f"【调取的记忆原文】\n{detail[:9000]}\n\n"
@@ -1193,7 +1246,7 @@ class TwoTierAgyRouter:
                         reply_text = unwrapped or "我翻完小本本啦，刚刚脑子卡了一下壳，你再跟我说说好不好喵~ (｡•́︿•̀｡)"
                     else:
                         raw_clean = (raw_r or "").strip()
-                        if raw_clean.startswith("{") and ('"action"' in raw_clean or '"memory_target"' in raw_clean):
+                        if _looks_like_leaked_routing_json(raw_clean):
                             reply_text = "我翻完小本本啦，刚刚脑子卡了一下壳，你再跟我说说好不好喵~ (｡•́︿•̀｡)"
                         else:
                             reply_text = raw_clean or "我翻完小本本啦，刚刚走神了一下，我在听呢喵~"
@@ -1214,6 +1267,9 @@ class TwoTierAgyRouter:
                 }
 
         # Escalate to Tier 2 (neon-medium)
+        if int(_get_tier1_session(chat_id).get("epoch") or 0) != snap_epoch:
+            print(f"[tier1-stale-escalate] chat={chat_id} epoch changed, abort stale escalate", flush=True)
+            return {"tier": 1, "action": "stale_aborted", "reply": ""}
         ack_text = decision["reply"] or "收到，这活我切主模型来帮你处理，稍等~"
         task_brief = decision["task_brief"] or user_text
         if all_imgs:
@@ -1393,7 +1449,7 @@ class TwoTierAgyRouter:
             f"或用 `python \"{VIDEO_DIGEST_SCRIPT}\" frames \"<视频路径>\" --frames 8` 抽帧拼图辅助纵览。\n"
             f"- 如果任务包含 B站/YouTube 等在线视频链接，优先运行 `python \"{VIDEO_DIGEST_SCRIPT}\" digest \"<链接>\"` 抓字幕、B站高能弹幕与关键帧拼图后再总结。\n"
             "- 如果用户让你画图/生图/修图，请调用内置 `image-generator` (Nano Banana) 子代理生成图片并拿到保存路径；"
-            f"若涉及画猫娘搭档本人或表情包，务必在调用 `image-generator` 时把官方立绘文件 `{CATGIRL_REF_PATH}` 作为**参考图（reference image）**直接传给它进行参考生图，严格保持同一个角色的长相、发型（蓝紫渐变双团子长卷发）、猫耳尾巴、异色瞳与星空服装一致。\n"
+            f"若涉及画角色本人或表情包，务必在调用 `image-generator` 时把官方立绘文件 `{CATGIRL_REF_PATH}` 作为**参考图（reference image）**直接传给它进行参考生图，严格保持同一个角色的长相、发型（蓝紫渐变双团子长卷发）、猫耳尾巴、异色瞳与星空服装一致。\n"
             "- 如果需要把生成或找到的本地图片直接发到用户 QQ，请在最终回复末尾单独一行写：`[SEND_IMAGE:完整图片路径]`（路由器会自动把该图发给用户并清理标记）。\n"
             "【Windows 启动软件铁律】：打开桌面软件必须用 `Start-Process explorer.exe -ArgumentList '\"<完整exe路径>\"'`，防止进程退出被回收。\n"
             "【AGY 任意会话桥接能力】：若管理员让你读取电脑上 Antigravity 桌面端（GUI）或 CLI 中任意会话的回复，或向某会话转告指令并转发回复，可直接运行：\n"

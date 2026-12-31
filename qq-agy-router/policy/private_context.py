@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -111,8 +112,42 @@ def _format_turns_lines(items: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+_SUMMARY_BACKOFF_LOCK = threading.Lock()
+_SUMMARY_BACKOFF: dict[str, dict[str, float | int]] = {}
+
+
+def _is_summary_in_backoff(chat_id: str) -> bool:
+    with _SUMMARY_BACKOFF_LOCK:
+        st = _SUMMARY_BACKOFF.get(chat_id)
+        if not st:
+            return False
+        return time.monotonic() < float(st.get("next_try", 0.0))
+
+
+def _record_summary_failure(chat_id: str) -> int:
+    with _SUMMARY_BACKOFF_LOCK:
+        st = _SUMMARY_BACKOFF.get(chat_id) or {"fails": 0, "next_try": 0.0}
+        fails = int(st.get("fails", 0)) + 1
+        cool = 60.0 if fails == 1 else (180.0 if fails == 2 else 300.0)
+        _SUMMARY_BACKOFF[chat_id] = {"fails": fails, "next_try": time.monotonic() + cool}
+        return fails
+
+
+def _get_summary_fail_count(chat_id: str) -> int:
+    with _SUMMARY_BACKOFF_LOCK:
+        st = _SUMMARY_BACKOFF.get(chat_id)
+        return int(st.get("fails", 0)) if st else 0
+
+
+def _clear_summary_backoff(chat_id: str) -> None:
+    with _SUMMARY_BACKOFF_LOCK:
+        _SUMMARY_BACKOFF.pop(chat_id, None)
+
+
 def _run_rolling_summary(chat_id: str) -> bool:
-    """用本地免费 qwen3.5:4b 将滚出滑窗的旧对话浓缩进实时前情概括（带 epoch + seq 防 /clear_ctx 诈尸与错删）。"""
+    """用本地免费 qwen3.5:4b 将滚出滑窗的旧对话浓缩进实时前情概括（带 epoch + seq 防 /clear_ctx 诈尸与错删，失败带退避与折半缩批）。"""
+    if _is_summary_in_backoff(chat_id):
+        return False
     with _CONTEXT_LOCK:
         sstore, ok_read = _load_summary_store_checked()
         if not ok_read:
@@ -128,15 +163,18 @@ def _run_rolling_summary(chat_id: str) -> bool:
     if not pending:
         return False
 
-    batch = pending[:16]
+    prev_fails = _get_summary_fail_count(chat_id)
+    batch_limit = 8 if prev_fails >= 1 else 16
+    text_limit = 2400 if prev_fails >= 1 else 4200
+    batch = pending[:batch_limit]
     max_consumed_seq = max(int(it.get("seq") or 0) for it in batch)
-    batch_text = _format_turns_lines(batch)[:4500]
+    batch_text = _format_turns_lines(batch)[:text_limit]
     obj = call_ollama_json(
         system_prompt=(
             "你是私聊对话的实时记忆概括器。请将【已有前情概括】与【新滚出的早期对话】合并成一份连贯、高保真的结构化前情概括。\n"
             "要求：\n"
             "1. 严格输出单行合法 JSON：{\"summary\": \"...\"}\n"
-            "2. 用简体中文写，控制在 450~900 字以内，保留鲜活细节、别写成干巴巴的公文腔；\n"
+            "2. 用简体中文写，严格控制在 300~550 字以内，保留鲜活细节、别写成干巴巴的公文腔；\n"
             "3. 按三小节组织：①近期生活事实与状态（如考试/作息/住处/健康等）②双方爱称、梗与约定 ③尚未聊完的话题或待办；\n"
             "4. 淘汰无意义的寒暄废话和已过期的临时过渡句；绝不编造原文没有的事实。"
         ),
@@ -145,13 +183,16 @@ def _run_rolling_summary(chat_id: str) -> bool:
             f"【新滚出的早期对话（共 {len(batch)} 条）】\n{batch_text}\n\n"
             "请输出更新后的 JSON："
         ),
-        num_predict=1400,
+        num_predict=1200,
         timeout=35,
         num_ctx=8192,
     )
     new_summary = str((obj or {}).get("summary") or "").strip()
     if not new_summary:
+        fails = _record_summary_failure(chat_id)
+        print(f"[rolling-summary-backoff] chat={chat_id} fails={fails} batch={len(batch)}", flush=True)
         return False
+    _clear_summary_backoff(chat_id)
 
     with _CONTEXT_LOCK:
         sstore, ok_read2 = _load_summary_store_checked()
@@ -179,6 +220,8 @@ def _run_rolling_summary(chat_id: str) -> bool:
 
 def _trigger_rolling_summary_async(chat_id: str) -> None:
     if os.environ.get("ROLLING_SUMMARY_ENABLED", "1").strip() != "1":
+        return
+    if _is_summary_in_backoff(chat_id):
         return
     with _SUMMARY_INFLIGHT_LOCK:
         if chat_id in _SUMMARY_INFLIGHT:
@@ -315,19 +358,30 @@ def _normalize_pending_sync(raw: Any) -> list[str]:
 
 
 def _load_tier1_sessions_unlocked(*, recover_corrupt: bool = False) -> tuple[dict[str, dict[str, Any]], bool]:
-    """调用方必须已持有 _CONTEXT_LOCK。文件损坏时按需备份并自愈重置为空字典。"""
+    """调用方必须已持有 _CONTEXT_LOCK。仅确认 JSON 真损坏时才备份并自愈，严禁因瞬时 PermissionError 清空会话（雷点 #34）。"""
     store, ok = read_json_safe(TIER1_SESSION_FILE, {}, expected_type=dict)
     if ok:
         return store, True
-    if recover_corrupt:
+    if recover_corrupt and TIER1_SESSION_FILE.exists():
+        # 严格区分“瞬时权限锁/IO 失败”与“真实 JSON 语法/根类型损坏”
         try:
-            if TIER1_SESSION_FILE.exists():
-                bak = TIER1_SESSION_FILE.with_name(f"tier1_sessions.corrupt.{int(time.time())}.json")
-                os.replace(TIER1_SESSION_FILE, bak)
-                print(f"[tier1-session-warn] 检测到损坏的会话文件，已备份至 {bak.name} 并重建", flush=True)
+            raw = TIER1_SESSION_FILE.read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed, True
         except OSError as exc:
-            print(f"[tier1-session-warn] 备份损坏会话文件失败: {exc}", flush=True)
-        return {}, True
+            print(f"[tier1-session-warn] 读取 tier1_sessions.json 遭遇瞬时 IO/权限锁，拒绝覆写: {exc}", flush=True)
+            return {}, False
+        except json.JSONDecodeError:
+            pass
+        try:
+            bak = TIER1_SESSION_FILE.with_name(f"tier1_sessions.corrupt.{int(time.time())}.json")
+            os.replace(TIER1_SESSION_FILE, bak)
+            print(f"[tier1-session-warn] 检测到损坏的会话文件，已备份至 {bak.name} 并重建", flush=True)
+            return {}, True
+        except OSError as exc:
+            print(f"[tier1-session-warn] 备份损坏会话文件失败，拒绝覆写原文件: {exc}", flush=True)
+            return {}, False
     print("[tier1-session-warn] 读取 tier1_sessions.json 失败，本轮跳过持久化写入", flush=True)
     return {}, False
 
@@ -345,11 +399,12 @@ def _save_tier1_sessions_unlocked(data: dict[str, dict[str, Any]]) -> bool:
 def _extract_tier1_session_entry(store: dict[str, Any], chat_id: str) -> dict[str, Any]:
     raw = store.get(chat_id)
     if not isinstance(raw, dict):
-        return {"conversation_id": "", "turns": 0, "model": "", "epoch": 0, "pending_sync": []}
+        return {"conversation_id": "", "turns": 0, "model": "", "effort": "", "epoch": 0, "pending_sync": []}
     return {
         "conversation_id": str(raw.get("conversation_id") or "").strip(),
         "turns": max(0, _safe_int(raw.get("turns"), 0)),
         "model": str(raw.get("model") or "").strip(),
+        "effort": str(raw.get("effort") or "").strip(),
         "epoch": max(0, _safe_int(raw.get("epoch"), 0)),
         "created_at": str(raw.get("created_at") or ""),
         "updated_at": str(raw.get("updated_at") or ""),
@@ -369,6 +424,7 @@ def _update_tier1_session(
     conversation_id: str,
     turns: int,
     model: str,
+    effort: str = "",
     expected_epoch: int | None = None,
     consumed_sync: list[str] | None = None,
 ) -> bool:
@@ -404,6 +460,7 @@ def _update_tier1_session(
             "conversation_id": conversation_id,
             "turns": max(0, _safe_int(turns, 0)),
             "model": model,
+            "effort": (effort or "").strip(),
             "epoch": cur_epoch,
             "created_at": created_at,
             "updated_at": now_str,
@@ -424,6 +481,7 @@ def _clear_tier1_session(chat_id: str, *, bump_epoch: bool = False) -> None:
                 "conversation_id": "",
                 "turns": 0,
                 "model": "",
+                "effort": "",
                 "epoch": next_epoch,
                 "created_at": "",
                 "updated_at": "",

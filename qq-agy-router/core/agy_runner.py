@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
@@ -51,6 +52,112 @@ _EN_TRANSITION_LINE_RE = re.compile(
 )
 
 
+class ToolLoopDetector:
+    """流式工具调用死循环哈希熔断器：连续 N 轮不同调用执行完全相同工具签名即触发熔断。"""
+
+    _IGNORED_STEP_TYPES = frozenset(
+        {"", "user_input", "agent_response", "planner_response", "thinking", "checkpoint", "system_message"}
+    )
+
+    def __init__(self, max_consecutive: int = 6) -> None:
+        self.max_consecutive = max(2, int(max_consecutive))
+        self._last_sig: str = ""
+        self._streak: int = 0
+        self._seen_step_indices: set[int] = set()
+        self._seen_call_ids: set[str] = set()
+        self.tripped: bool = False
+        self.tripped_detail: str = ""
+
+    @staticmethod
+    def _extract_args_str(container: dict[str, Any], keys: tuple[str, ...]) -> tuple[bool, str]:
+        for k in keys:
+            val = container.get(k)
+            if val is not None:
+                if isinstance(val, (dict, list)):
+                    return True, json.dumps(val, ensure_ascii=False, sort_keys=True)
+                s = str(val).strip()
+                if s:
+                    return True, s
+        return False, ""
+
+    def observe_event(self, ev: dict[str, Any]) -> bool:
+        """观察一条 stream-json 事件，若触发死循环熔断返回 True。"""
+        if self.tripped:
+            return True
+        ev_type = str(ev.get("event") or "")
+        tool_name = ""
+        has_args = False
+        args_str = ""
+        sidx: int | None = None
+
+        if ev_type == "step_update":
+            su = ev.get("step_update")
+            if not isinstance(su, dict):
+                return False
+            stype = str(su.get("step_type") or "").strip().lower()
+            state = str(su.get("state") or "").strip().upper()
+            if state != "DONE" or stype in self._IGNORED_STEP_TYPES:
+                return False
+            raw_sidx = su.get("step_index")
+            if isinstance(raw_sidx, int):
+                if raw_sidx in self._seen_step_indices:
+                    return False
+                sidx = raw_sidx
+            call_id = str(su.get("tool_call_id") or su.get("call_id") or "").strip()
+            if call_id and call_id in self._seen_call_ids:
+                return False
+            # 优先适配 agy.exe 真实 stream-json 协议（嵌套 tool_info: {name, parameters, output}）
+            tinfo = su.get("tool_info")
+            if isinstance(tinfo, dict):
+                tool_name = str(tinfo.get("name") or tinfo.get("tool_name") or su.get("tool_name") or stype).strip()
+                has_args, args_str = self._extract_args_str(
+                    tinfo, ("parameters", "args", "input", "command", "tool_args")
+                )
+            if not has_args:
+                tool_name = str(su.get("tool_name") or su.get("name") or tool_name or stype).strip()
+                has_args, args_str = self._extract_args_str(
+                    su, ("tool_args", "args", "parameters", "command", "input", "summary")
+                )
+        elif ev_type in ("tool_use", "tool_call"):
+            raw_sidx = ev.get("step_index")
+            if isinstance(raw_sidx, int):
+                if raw_sidx in self._seen_step_indices:
+                    return False
+                sidx = raw_sidx
+            call_id = str(ev.get("tool_call_id") or ev.get("call_id") or ev.get("id") or "").strip()
+            if call_id and call_id in self._seen_call_ids:
+                return False
+            tool_name = str(ev.get("tool_name") or ev.get("name") or "").strip()
+            has_args, args_str = self._extract_args_str(ev, ("parameters", "tool_args", "args", "input"))
+        else:
+            return False
+
+        # 无参数明细的裸事件不参与同签名误判，也不提前污染去重集合
+        if not tool_name or not has_args:
+            self._last_sig = ""
+            self._streak = 0
+            return False
+
+        if sidx is not None:
+            self._seen_step_indices.add(sidx)
+        if call_id:
+            self._seen_call_ids.add(call_id)
+
+        sig = hashlib.sha1(f"{tool_name}\x1f{args_str}".encode("utf-8", errors="replace")).hexdigest()[:16]
+        if sig == self._last_sig:
+            self._streak += 1
+        else:
+            self._last_sig = sig
+            self._streak = 1
+
+        if self._streak >= self.max_consecutive:
+            self.tripped = True
+            step_suffix = f"（step={sidx}）" if sidx is not None else ""
+            self.tripped_detail = f"工具 {tool_name} 连续 {self._streak} 轮执行完全相同参数{step_suffix}"
+            return True
+        return False
+
+
 def as_bool(val: Any, default: bool = False) -> bool:
     """严格解析弱模型 JSON 中的布尔值，避免 bool('false') == True 绕过安全/触发判定。"""
     if val is None:
@@ -69,24 +176,20 @@ def as_bool(val: Any, default: bool = False) -> bool:
 
 
 def extract_agy_text(raw_stdout: str) -> str:
-    text = raw_stdout.strip()
+    text = (raw_stdout or "").strip()
     if not text:
         return ""
-    try:
-        data = json.loads(text)
-        if isinstance(data, dict):
-            if isinstance(data.get("structured_output"), (dict, list)):
-                return json.dumps(data["structured_output"], ensure_ascii=False)
-            for key in ("response", "result", "text", "content", "output"):
-                val = data.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
-            denied = data.get("denied_actions")
-            if denied:
-                return f"[权限被拦截] {json.dumps(denied, ensure_ascii=False)}"
+    data = _parse_agy_json_envelope(text)
+    if isinstance(data, dict):
+        if isinstance(data.get("structured_output"), (dict, list)):
+            return json.dumps(data["structured_output"], ensure_ascii=False)
+        for key in ("response", "result", "text", "content", "output"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        if data.get("denied_actions"):
             return ""
-    except json.JSONDecodeError:
-        pass
+        return ""
     return text
 
 
@@ -227,6 +330,32 @@ def build_isolation_context(
     return str(sdir), settings_path, env_overrides
 
 
+_MODEL_EFFORT_SUFFIX_RE = re.compile(r"-(none|low|medium|high|xhigh|max)$", re.IGNORECASE)
+_TRANSIENT_NET_ERR_RE = re.compile(
+    r"(?:fetchuserinfo\":\s*eof|unexpected\s+eof|connection\s+reset\s+by\s+peer|wsarecv|tls\s+handshake\s+timeout|broken\s+pipe|eof\s*$)",
+    re.IGNORECASE,
+)
+
+
+def resolve_model_effort(model: str, env_key: str, default_effort: str = "") -> str:
+    """
+    统一推导 --effort：
+    - 若对应环境变量显式配置（且非空），优先采用；
+    - 否则若 model 名称本身已带 -low/-medium/-high/-xhigh 等变体后缀，返回空串交给 agy 按模型名直选，防止参数冲突；
+    - 否则回退到 default_effort。
+    """
+    explicit = os.environ.get(env_key)
+    if explicit is not None:
+        return explicit.strip()
+    if _MODEL_EFFORT_SUFFIX_RE.search((model or "").strip()):
+        return ""
+    return (default_effort or "").strip()
+
+
+def _is_transient_network_error(err_text: str) -> bool:
+    return bool(_TRANSIENT_NET_ERR_RE.search((err_text or "").strip()))
+
+
 def build_agy_command(
     *,
     prompt: str,
@@ -260,20 +389,22 @@ def build_agy_command(
         run_env.update(env_ov)
         sandbox = True
 
+    use_stdin = len(prompt or "") > 8000
     cmd = [
         agy_bin,
-        "-p",
-        prompt,
         "--model",
         model,
-        "--effort",
-        effort,
         "--mode",
         agy_mode,
         "--disable-slash-commands",
         "--output-format",
         output_format,
     ]
+    clean_effort = (effort or "").strip()
+    if clean_effort:
+        cmd[3:3] = ["--effort", clean_effort]
+    if not use_stdin:
+        cmd[1:1] = ["-p", prompt]
     if sandbox:
         cmd.append("--sandbox")
     if settings_path:
@@ -389,12 +520,13 @@ def run_agy_stream(
         sandbox_dir=sandbox_dir,
     )
 
+    use_stdin = "-p" not in cmd
     try:
         proc = subprocess.Popen(
             cmd,
             cwd=run_cwd,
             env=run_env,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -403,12 +535,14 @@ def run_agy_stream(
             bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
         if settings_path:
             try:
                 os.unlink(settings_path)
             except OSError:
                 pass
+        if getattr(exc, "winerror", None) == 206:
+            return False, f"命令行参数过长 (WinError 206): {exc}"
         return False, f"找不到命令 {agy_bin}，请检查 AGY_BIN 配置或 PATH"
     except Exception as exc:
         if settings_path:
@@ -417,6 +551,21 @@ def run_agy_stream(
             except OSError:
                 pass
         return False, f"启动 agy 异常: {exc}"
+
+    if use_stdin and proc.stdin is not None:
+        def _feed_stream_stdin(pipe: Any, payload: str) -> None:
+            try:
+                pipe.write(payload)
+                pipe.flush()
+            except Exception:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_feed_stream_stdin, args=(proc.stdin, prompt), daemon=True).start()
 
     line_q: queue.Queue[str | None] = queue.Queue()
     stderr_chunks: list[str] = []
@@ -469,6 +618,11 @@ def run_agy_stream(
     agent_step_order: list[int] = []
     eof = False
     proc_exited_at: float | None = None
+    try:
+        max_loop_rounds = max(2, int(os.environ.get("AGY_MAX_IDENTICAL_TOOL_ROUNDS", "6")))
+    except ValueError:
+        max_loop_rounds = 6
+    loop_detector = ToolLoopDetector(max_consecutive=max_loop_rounds)
 
     def _consume_line(raw_item: str) -> None:
         nonlocal last_activity, step_count, last_step_type, final_response
@@ -483,6 +637,8 @@ def run_agy_stream(
             return
         if not isinstance(ev, dict):
             return
+
+        loop_detector.observe_event(ev)
 
         ev_type = ev.get("event")
         if ev_type == "step_update":
@@ -510,9 +666,18 @@ def run_agy_stream(
         elif ev_type == "result":
             got_result_event = True
             res = ev.get("result") or {}
-            if res.get("error") or ev.get("error"):
+            res_status = str(res.get("status") or "").strip().upper()
+            if (
+                res.get("error")
+                or ev.get("error")
+                or res.get("is_error") is True
+                or ev.get("is_error") is True
+                or res_status in ("ERROR", "FAILED", "FAILURE")
+            ):
                 result_has_error = True
-                result_error_msg = str(res.get("error") or ev.get("error") or "")[:300]
+                result_error_msg = str(
+                    res.get("error") or ev.get("error") or res.get("message") or res.get("response") or res_status or "error"
+                )[:300]
             if isinstance(res.get("structured_output"), (dict, list)):
                 final_response = json.dumps(res["structured_output"], ensure_ascii=False)
                 has_structured_output = True
@@ -564,6 +729,12 @@ def run_agy_stream(
                 break
 
             _consume_line(item)
+            if loop_detector.tripped:
+                kill_proc_tree(proc)
+                return (
+                    False,
+                    f"检测到死循环（{loop_detector.tripped_detail}），已自动熔断中止防止浪费额度喵~",
+                )
 
         while True:
             try:
@@ -587,7 +758,9 @@ def run_agy_stream(
                 pass
 
     stderr_text = "".join(stderr_chunks).strip()
-    if proc.returncode != 0 and (not got_result_event or result_has_error):
+    if result_has_error:
+        return False, f"agy 返回错误: {(result_error_msg or stderr_text)[:300]}"
+    if proc.returncode != 0 and not got_result_event:
         err_detail = result_error_msg or stderr_text or "进程非零退出且未收到正常 result 事件"
         return False, f"agy 返回错误 (code={proc.returncode}): {err_detail[:300]}"
 
@@ -599,8 +772,6 @@ def run_agy_stream(
         has_structured_output=has_structured_output,
     )
 
-    if result_has_error and not final_response:
-        return False, f"agy 返回错误: {(result_error_msg or stderr_text)[:300]}"
     if proc.returncode != 0 and not final_response:
         return False, f"agy 返回错误 (code={proc.returncode}): {stderr_text[:300]}"
     if not final_response:
@@ -704,70 +875,100 @@ def run_agy_session(
     resume_id: str | None = None,
     proc_runner: Callable[..., tuple[int, str, str, bool]] | None = None,
 ) -> tuple[bool, str, str]:
-    """同步运行 agy.exe (--output-format json)，支持 --resume 并返回 (ok, text, conversation_id)。"""
-    cmd, run_cwd, run_env, settings_path, agy_bin = build_agy_command(
-        prompt=prompt,
-        model=model,
-        effort=effort,
-        workdir=workdir,
-        output_format="json",
-        json_schema=json_schema,
-        allow_tools=allow_tools,
-        sandbox=sandbox,
-        mode_override=mode_override,
-        isolation=isolation,
-        allowed_read_paths=allowed_read_paths,
-        sandbox_dir=sandbox_dir,
-        resume_id=resume_id,
-    )
-    runner = proc_runner or run_proc_with_tree_kill
+    """同步运行 agy.exe (--output-format json)，支持 --resume、偶发 EOF 瞬时抖动静默重试 1 次并返回 (ok, text, conversation_id)。"""
+    max_attempts = 2 if (proc_runner is None or proc_runner is run_proc_with_tree_kill) else 1
+    last_err = ""
+    t_start = time.monotonic()
 
-    try:
-        rc, raw_out, raw_err, timed_out = runner(
-            cmd,
-            cwd=run_cwd,
-            env=run_env,
-            timeout_sec=timeout_sec,
+    for attempt in range(max_attempts):
+        rem_timeout = timeout_sec if attempt == 0 else max(20, int(timeout_sec - (time.monotonic() - t_start)))
+        cmd, run_cwd, run_env, settings_path, agy_bin = build_agy_command(
+            prompt=prompt,
+            model=model,
+            effort=effort,
+            workdir=workdir,
+            output_format="json",
+            json_schema=json_schema,
+            allow_tools=allow_tools,
+            sandbox=sandbox,
+            mode_override=mode_override,
+            isolation=isolation,
+            allowed_read_paths=allowed_read_paths,
+            sandbox_dir=sandbox_dir,
+            resume_id=resume_id,
         )
-    except FileNotFoundError:
-        return False, f"找不到命令 {agy_bin}，请检查 AGY_BIN 配置或 PATH", ""
-    except Exception as exc:
-        return False, f"调用 agy 异常: {exc}", ""
-    finally:
-        if settings_path:
-            try:
-                os.unlink(settings_path)
-            except OSError:
-                pass
+        runner = proc_runner or run_proc_with_tree_kill
+        use_stdin = "-p" not in cmd
 
-    if timed_out:
-        return False, f"执行超时（超过 {timeout_sec} 秒），已强杀进程树", ""
+        try:
+            run_kwargs: dict[str, Any] = {
+                "cwd": run_cwd,
+                "env": run_env,
+                "timeout_sec": rem_timeout,
+            }
+            if use_stdin:
+                run_kwargs["stdin_text"] = prompt
+            rc, raw_out, raw_err, timed_out = runner(cmd, **run_kwargs)
+        except FileNotFoundError as exc:
+            if getattr(exc, "winerror", None) == 206:
+                return False, f"命令行参数过长 (WinError 206): {exc}", ""
+            return False, f"找不到命令 {agy_bin}，请检查 AGY_BIN 配置或 PATH", ""
+        except Exception as exc:
+            return False, f"调用 agy 异常: {exc}", ""
+        finally:
+            if settings_path:
+                try:
+                    os.unlink(settings_path)
+                except OSError:
+                    pass
 
-    stdout = (raw_out or "").strip()
-    stderr = (raw_err or "").strip()
-    envelope = _parse_agy_json_envelope(stdout)
-    env_err = _envelope_has_error(envelope)
-    if env_err:
-        return False, f"agy 返回错误: {env_err}", ""
+        if timed_out:
+            return False, f"执行超时（超过 {rem_timeout} 秒），已强杀进程树", ""
 
-    extracted = extract_agy_text(stdout)
-    if rc != 0:
-        has_valid_json_reply = bool(
-            envelope is not None
-            and not env_err
-            and extracted
-            and (envelope.get("structured_output") is not None or envelope.get("response"))
-        )
-        if not has_valid_json_reply:
-            err_detail = stderr or stdout
-            return False, f"agy 返回错误 (code={rc}): {err_detail[:300]}", ""
-    if not extracted:
-        err_detail = stderr or stdout or "stdout 为空"
-        return False, f"agy 未返回有效内容: {err_detail[:300]}", ""
+        stdout = (raw_out or "").strip()
+        stderr = (raw_err or "").strip()
+        envelope = _parse_agy_json_envelope(stdout)
+        env_err = _envelope_has_error(envelope)
+        if env_err:
+            last_err = f"agy 返回错误: {env_err}"
+            if attempt + 1 < max_attempts and _is_transient_network_error(env_err) and (time.monotonic() - t_start) < max(10, timeout_sec - 25):
+                print(f"[agy-net-retry] 检测到瞬时网络抖动，1.2s 后静默重试一次: {env_err[:120]}", flush=True)
+                time.sleep(1.2)
+                continue
+            return False, last_err, ""
 
-    parsed_cid = extract_agy_conversation_id(stdout)
-    conv_id = parsed_cid or ((resume_id or "").strip() if envelope is not None else "")
-    return True, extracted, conv_id
+        extracted = extract_agy_text(stdout)
+        if isinstance(envelope, dict) and envelope.get("denied_actions") and not extracted:
+            return False, "agy 工具权限被沙箱策略拦截且未产出正文回复", ""
+        if rc != 0:
+            has_valid_json_reply = bool(
+                envelope is not None
+                and not env_err
+                and extracted
+                and (envelope.get("structured_output") is not None or envelope.get("response"))
+            )
+            if not has_valid_json_reply:
+                err_detail = stderr or stdout
+                last_err = f"agy 返回错误 (code={rc}): {err_detail[:300]}"
+                if attempt + 1 < max_attempts and _is_transient_network_error(err_detail) and (time.monotonic() - t_start) < max(10, timeout_sec - 25):
+                    print(f"[agy-net-retry] 检测到瞬时网络抖动 (code={rc})，1.2s 后静默重试一次: {err_detail[:120]}", flush=True)
+                    time.sleep(1.2)
+                    continue
+                return False, last_err, ""
+        if not extracted:
+            err_detail = stderr or stdout or "stdout 为空"
+            last_err = f"agy 未返回有效内容: {err_detail[:300]}"
+            if attempt + 1 < max_attempts and _is_transient_network_error(err_detail) and (time.monotonic() - t_start) < max(10, timeout_sec - 25):
+                print(f"[agy-net-retry] 检测到空输出伴随瞬时网络抖动，1.2s 后静默重试一次: {err_detail[:120]}", flush=True)
+                time.sleep(1.2)
+                continue
+            return False, last_err, ""
+
+        parsed_cid = extract_agy_conversation_id(stdout)
+        conv_id = parsed_cid or ((resume_id or "").strip() if envelope is not None else "")
+        return True, extracted, conv_id
+
+    return False, last_err or "agy 调用失败", ""
 
 
 def run_agy(
@@ -817,15 +1018,23 @@ def extract_json_object(
         return None
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.DOTALL).strip()
 
-    def _matches(obj: Any) -> bool:
+    def _matches(obj: Any) -> dict[str, Any] | None:
         if not isinstance(obj, dict):
-            return False
-        return predicate(obj) if predicate is not None else True
+            return None
+        if predicate is None or predicate(obj):
+            return obj
+        # 若外层是 agy 信封对象，优先检查嵌套 structured_output / result 字典
+        for sub_k in ("structured_output", "result"):
+            sub = obj.get(sub_k)
+            if isinstance(sub, dict) and (predicate is None or predicate(sub)):
+                return sub
+        return None
 
     try:
         obj = json.loads(cleaned)
-        if _matches(obj):
-            return obj
+        matched = _matches(obj)
+        if matched is not None:
+            return matched
     except json.JSONDecodeError:
         pass
 
@@ -838,8 +1047,9 @@ def extract_json_object(
             break
         try:
             obj, end_idx = decoder.raw_decode(text, idx)
-            if _matches(obj):
-                return obj
+            matched = _matches(obj)
+            if matched is not None:
+                return matched
             pos = max(idx + 1, end_idx)
         except json.JSONDecodeError:
             pos = idx + 1

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 大号管理员控制面板与热更新配置管理器（state/router_config.json）：
-- 仅大号白名单（ADMIN_UINS，默认 1000000000）可在私聊中查询状态面板、开关群聊、单独调节每个群/私聊的回复与生图频率。
+- 仅大号白名单（ADMIN_UINS，默认 1321953490）可在私聊中查询状态面板、开关群聊、单独调节每个群/私聊的回复与生图频率。
 - 所有改动即时落盘并生效，无需重启进程。
 """
 
@@ -25,12 +25,12 @@ CONFIG_FILE = STATE_DIR / "router_config.json"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "global_group_enabled": True,
-    "guard_admin_outbound": True,
+    "guard_admin_outbound": False,
     "fast_local_triage": True,
     "breaking_news_radar_enabled": True,
     "groups": {
         "100000001": {
-            "name": "示例测试群",
+            "name": "示例交流群",
             "enabled": True,
             "reply_cooldown_sec": 5,
             "chime_cooldown_sec": 70,
@@ -42,7 +42,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         }
     },
     "private_chats": {
-        "1000000000": {
+        "1321953490": {
             "name": "大号(管理员)",
             "enabled": True,
             "is_admin": True,
@@ -71,7 +71,7 @@ class RouterConfigManager:
         if not isinstance(data, dict):
             return json.loads(json.dumps(DEFAULT_CONFIG)), False
         data.setdefault("global_group_enabled", True)
-        data.setdefault("guard_admin_outbound", True)
+        data.setdefault("guard_admin_outbound", False)
         data.setdefault("fast_local_triage", True)
         data.setdefault("breaking_news_radar_enabled", True)
         data.setdefault("groups", {})
@@ -107,7 +107,7 @@ class RouterConfigManager:
         return self.get_config().get("private_chats", {}).get(str(uin))
 
     def should_guard_admin_outbound(self) -> bool:
-        return bool(self.get_config().get("guard_admin_outbound", True))
+        return bool(self.get_config().get("guard_admin_outbound", False))
 
     def is_fast_local_triage_enabled(self) -> bool:
         return bool(self.get_config().get("fast_local_triage", True))
@@ -140,10 +140,12 @@ class RouterConfigManager:
                     "--query-gpu=utilization.gpu,memory.used,memory.total",
                     "--format=csv,noheader",
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=3,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 return proc.stdout.strip()
@@ -261,14 +263,16 @@ class RouterConfigManager:
                 "• /mem（或 /小本本）— 查看/管理自动加深的小本本记忆（支持 /mem add / del / run / clear）",
                 "",
                 "【7. AGY 桌面/CLI 任意会话桥接与 X 吃瓜情报官】",
-                "• /gui <一句话>（或 /桌面）— 一键秒传给桌面端主会话并转发回复（支持引用任意 QQ 消息直接零复制转发）",
+                "• /desktop <一句话>（或 /zg、@桌面端主会话）— 一键秒传给桌面端主会话并转发回复（支持引用任意 QQ 消息直接零复制转发）",
                 "• /x [关键词]（或 /吃瓜、/情报）— 让桌面端主会话用已登录 X 浏览器按防营销号打分制刷一轮热瓜与高赞 AI 玩法并推回 QQ",
                 "• /radar [on|off|now]（或 /大瓜雷达）— 静默大瓜雷达：白天定时免费巡逻，仅 ≥90 分核弹级大瓜主动发 QQ",
                 "• /conv list（或 /conv）— 列出电脑上最近活跃的 AGY [GUI] 桌面会话与 [CLI] 会话",
-                "• /conv read <编号|ID|关键词|gui> [轮数] — 读取任意 AGY 会话的最新回复与记录",
+                "• /conv status（或 /conv 账本）— 查看最近跨会话传话委派账本与状态",
+                "• /retry [编号]（或 /重试）— 一键重发最近一次失败（或指定编号）的跨会话传话",
+                "• /conv read [编号|ID|关键词|gui] [轮数] — 读取指定 AGY 会话最新回复（省略参数默认读桌面最新 1 轮，超长自动分段）",
                 "• /conv send <gui|编号|ID> <指令> — 向指定 AGY 会话转告指令（GUI 走键鼠自动输入并盯日志回读，CLI 原生续接）并转发回复",
                 "",
-                "（说明：所有修改即时落盘热生效；大号 1000000000 默认豁免所有冷却限流；非管理员白名单私聊支持隔离生成 PPT/Word 文档）",
+                "（说明：所有修改即时落盘热生效；大号 1321953490 默认豁免所有冷却限流；非管理员白名单私聊支持隔离生成 PPT/Word 文档）",
             ]
         )
 
@@ -289,7 +293,9 @@ class RouterConfigManager:
         parts = raw.split()
         cmd = parts[0].lower()
 
-        if cmd == "/group" and len(parts) >= 2:
+        if cmd == "/group":
+            if len(parts) < 2:
+                return "用法：/group on|off [群号] 或 /group add <群号> <群名> 或 /group del <群号>"
             sub = parts[1].lower()
             with self._lock:
                 cfg, ok_read = self._load_unlocked_checked()
@@ -351,7 +357,9 @@ class RouterConfigManager:
 
             return "用法：/group on|off [群号] 或 /group add <群号> <群名> 或 /group del <群号>"
 
-        if cmd == "/rate" and len(parts) >= 4:
+        if cmd == "/rate":
+            if len(parts) < 4:
+                return "用法：/rate <群号|QQ号|all> <reply|chime|img|doc> <秒数>"
             target = parts[1].strip()
             metric = parts[2].lower()
             try:
@@ -392,7 +400,9 @@ class RouterConfigManager:
                     return f"已将私聊 {target} 的 {metric} 冷却调整为 {sec} 秒喵~"
             return f"未找到群或私聊 ID：{target}"
 
-        if cmd == "/friend" and len(parts) >= 3:
+        if cmd == "/friend":
+            if len(parts) < 3:
+                return "用法：/friend add <QQ号> <好友名> 或 /friend del <QQ号>"
             sub = parts[1].lower()
             fuin = parts[2].strip()
             with self._lock:
@@ -445,7 +455,9 @@ class RouterConfigManager:
                     return f"客态私聊列表里没有 {fuin}。"
             return "用法：/friend add <QQ号> <好友名> 或 /friend del <QQ号>"
 
-        if cmd == "/chat" and len(parts) >= 3:
+        if cmd == "/chat":
+            if len(parts) < 3:
+                return "用法：/chat on|off <群号或QQ号>"
             sub = parts[1].lower()
             cid = parts[2].strip()
             if sub in ("on", "off"):
@@ -462,8 +474,11 @@ class RouterConfigManager:
                             self._save_unlocked(cfg)
                             return f"会话 {cid} 已{'开启' if val else '静音'}。"
                 return f"未找到会话 ID：{cid}"
+            return "用法：/chat on|off <群号或QQ号>"
 
-        if cmd == "/banword" and len(parts) >= 2:
+        if cmd == "/banword":
+            if len(parts) < 2:
+                return "用法：/banword list | /banword add <词> | /banword del <词> | /banword admin on|off"
             sub = parts[1].lower()
             if sub == "list":
                 words = safety_guard.list_banwords()
@@ -526,8 +541,10 @@ class RouterConfigManager:
                     val = True
                 elif sub in ("off", "0", "false", "关", "关闭"):
                     val = False
-                else:
+                elif sub in ("now", "status", "扫", "状态"):
                     return None
+                else:
+                    return "用法：/radar [status|now|on|off]（支持 `/大瓜雷达 扫` / `/大瓜雷达 开` / `/大瓜雷达 关`）"
                 with self._lock:
                     cfg, ok_read = self._load_unlocked_checked()
                     if not ok_read:
@@ -544,11 +561,14 @@ class RouterConfigManager:
                 _, text_out = agy_conv_bridge.list_conversations()
                 return text_out
             sub = parts[1].lower()
-            if sub in ("read", "cat", "show", "读", "查看") and len(parts) >= 3:
-                turns = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 4
-                return agy_conv_bridge.read_conversation(parts[2], turns=turns)
+            if sub in ("status", "ledger", "账本", "状态"):
+                return agy_conv_bridge.format_ledger_report()
+            if sub in ("read", "cat", "show", "读", "查看"):
+                target = parts[2] if len(parts) >= 3 else "gui"
+                turns = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 1
+                return agy_conv_bridge.read_conversation(target, turns=turns)
             if sub in ("send", "say", "发", "转告"):
                 return "用法：/conv send <gui|编号|ID> <要转告的指令>"
-            return "用法：/conv list | /conv read <编号|ID|关键词|gui> [轮数] | /conv send <gui|编号|ID> <指令>"
+            return "用法：/conv list | /conv status | /conv read [编号|ID|关键词|gui] [轮数] | /conv send <gui|编号|ID> <指令> | /retry [编号]"
 
         return None

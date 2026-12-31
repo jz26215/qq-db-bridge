@@ -65,13 +65,11 @@ _CACHE_TRIE: dict[str, Any] = {}  # DFA Prefix Trie for O(N) matching even on 10
 
 
 def normalize_for_match(text: str) -> str:
-    """去除零宽字符、空白和常见插空符号，并将全角转半角小写，对抗拆字绕过。"""
+    """全角转半角小写后仅保留字母/汉字/数字（Unicode L/N 类别），彻底消除隐形符、标点、Emoji 与拆字绕过。"""
     if not text:
         return ""
     s = unicodedata.normalize("NFKC", text).lower()
-    # 移除零宽字符、空白及常见混淆分隔符
-    s = re.sub(r"[\s\u200b-\u200f\u2060\ufeff\-_.*·•/|\\~`!@#$%^&()+=\[\]{};:'\",<>?，。！？、；：“”‘’（）【】《》—…]+", "", s)
-    return s
+    return "".join(ch for ch in s if unicodedata.category(ch)[:1] in ("L", "N"))
 
 
 _AUDIT_LOCK = threading.Lock()
@@ -227,8 +225,11 @@ def match_local_banword(text: str) -> str | None:
 
 
 def _needs_llm_audit(text: str) -> bool:
+    norm = normalize_for_match(text)
     for pat in BAIT_OR_SUSPECT_PATTERNS:
         if re.search(pat, text, flags=re.IGNORECASE):
+            return True
+        if norm and re.search(pat, norm, flags=re.IGNORECASE):
             return True
     return False
 
@@ -243,7 +244,12 @@ def _ollama_safety_audit(text: str, scene: str = "qq_chat") -> tuple[bool, str]:
         "普通日常闲聊、正常学习/工作/技术/作业文档、正常二次元画图均属于安全（safe=true），切勿误杀。\n"
         '严格输出 JSON：{"safe": true或false, "reason": "15字以内简短理由"}。'
     )
-    user_p = f"场景：{scene}\n内容：{text[:500]}\n请判断："
+    if len(text) <= 800:
+        audit_text = text
+    else:
+        # 头尾保留，确保超过 550 字正文后的尾部 [引用] 内容永不被裁切绕过
+        audit_text = f"{text[:550]}\n...\n{text[-250:]}"
+    user_p = f"场景：{scene}\n内容：{audit_text}\n请判断："
     obj = call_ollama_json(sys_p, user_p, num_predict=96, timeout=15)
     if not isinstance(obj, dict):
         return True, ""  # 本地模型不可用时降级放行，依靠本地词库兜底

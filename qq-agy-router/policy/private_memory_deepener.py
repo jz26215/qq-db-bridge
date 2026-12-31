@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
@@ -24,6 +25,7 @@ from core.proc_utils import atomic_write_json, env_int as _env_int, read_json_sa
 
 DEEPENED_MEM_FILE = STATE_DIR / "private_learned_memories.json"
 DEEPEN_ENABLED = as_bool(os.environ.get("AGY_MEMORY_DEEPEN_ENABLED", "1"), default=True)
+AUTO_OLLAMA_DEEPEN = as_bool(os.environ.get("AGY_MEMORY_AUTO_OLLAMA", "0"), default=False)
 DEEPEN_EVERY_MSGS = _env_int("AGY_MEMORY_DEEPEN_EVERY_MSGS", 10, minimum=4)
 MAX_PROMOTED_ITEMS = _env_int("AGY_MEMORY_MAX_PROMOTED", 20, minimum=6)
 MAX_CANDIDATE_ITEMS = _env_int("AGY_MEMORY_MAX_CANDIDATES", 25, minimum=6)
@@ -93,15 +95,26 @@ def _load_store_unlocked(*, recover_corrupt: bool = False) -> tuple[dict[str, di
     store, ok = read_json_safe(DEEPENED_MEM_FILE, {}, expected_type=dict)
     if ok:
         return store, True
-    if recover_corrupt:
+    if recover_corrupt and DEEPENED_MEM_FILE.exists():
+        # 严格区分“瞬时 PermissionError/OSError”与“真实 JSON 损坏”（雷点 #34）
         try:
-            if DEEPENED_MEM_FILE.exists():
-                bak = DEEPENED_MEM_FILE.with_name(f"private_learned_memories.corrupt.{int(time.time())}.json")
-                os.replace(DEEPENED_MEM_FILE, bak)
-                print(f"[mem-deepen-warn] 检测到损坏的加深记忆文件，已备份至 {bak.name} 并重建", flush=True)
+            raw = DEEPENED_MEM_FILE.read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed, True
         except OSError as exc:
-            print(f"[mem-deepen-warn] 备份损坏文件失败: {exc}", flush=True)
-        return {}, True
+            print(f"[mem-deepen-warn] 读取加深记忆文件遭遇瞬时 IO/权限锁，拒绝覆写: {exc}", flush=True)
+            return {}, False
+        except json.JSONDecodeError:
+            pass
+        try:
+            bak = DEEPENED_MEM_FILE.with_name(f"private_learned_memories.corrupt.{int(time.time())}.json")
+            os.replace(DEEPENED_MEM_FILE, bak)
+            print(f"[mem-deepen-warn] 检测到损坏的加深记忆文件，已备份至 {bak.name} 并重建", flush=True)
+            return {}, True
+        except OSError as exc:
+            print(f"[mem-deepen-warn] 备份损坏文件失败，拒绝覆写原文件: {exc}", flush=True)
+            return {}, False
     return {}, False
 
 
@@ -154,12 +167,39 @@ def _normalize_bucket(raw: Any) -> dict[str, Any]:
             )
     next_id = max(int(b.get("next_id") or 1), max_num + 1)
     return {
+        "epoch": max(0, int(b.get("epoch") or 0)),
         "next_id": next_id,
         "msgs_since_deepen": max(0, int(b.get("msgs_since_deepen") or 0)),
         "last_deepen_ts": float(b.get("last_deepen_ts") or 0.0),
         "last_deepen_at": str(b.get("last_deepen_at") or ""),
         "items": items,
     }
+
+
+_DEEPEN_BACKOFF_LOCK = threading.Lock()
+_DEEPEN_BACKOFF: dict[str, dict[str, float | int]] = {}
+
+
+def _is_deepen_in_backoff(chat_id: str) -> bool:
+    with _DEEPEN_BACKOFF_LOCK:
+        st = _DEEPEN_BACKOFF.get(chat_id)
+        if not st:
+            return False
+        return time.monotonic() < float(st.get("next_try", 0.0))
+
+
+def _record_deepen_failure(chat_id: str) -> int:
+    with _DEEPEN_BACKOFF_LOCK:
+        st = _DEEPEN_BACKOFF.get(chat_id) or {"fails": 0, "next_try": 0.0}
+        fails = int(st.get("fails", 0)) + 1
+        cool = 60.0 if fails == 1 else (180.0 if fails == 2 else 300.0)
+        _DEEPEN_BACKOFF[chat_id] = {"fails": fails, "next_try": time.monotonic() + cool}
+        return fails
+
+
+def _clear_deepen_backoff(chat_id: str) -> None:
+    with _DEEPEN_BACKOFF_LOCK:
+        _DEEPEN_BACKOFF.pop(chat_id, None)
 
 
 def _item_score(item: dict[str, Any], now_ts: float) -> float:
@@ -172,28 +212,42 @@ def _item_score(item: dict[str, Any], now_ts: float) -> float:
     return cnt * 2.0 + explicit_bonus + recency_bonus - age_days * decay_rate
 
 
-def _prune_items(items: list[dict[str, Any]], now_ts: float) -> list[dict[str, Any]]:
+def _prune_items(
+    items: list[dict[str, Any]],
+    now_ts: float,
+    protected_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    protected = protected_ids or set()
     promoted = [it for it in items if it.get("status") == "promoted"]
     candidates = [
         it for it in items
         if it.get("status") != "promoted"
-        and (now_ts - float(it.get("last_seen_ts") or now_ts)) <= CANDIDATE_TTL_DAYS * 86400.0
+        and (
+            it.get("id") in protected
+            or (now_ts - float(it.get("last_seen_ts") or now_ts)) <= CANDIDATE_TTL_DAYS * 86400.0
+        )
     ]
 
     if len(promoted) > MAX_PROMOTED_ITEMS:
-        promoted.sort(key=lambda it: _item_score(it, now_ts), reverse=True)
+        promoted.sort(key=lambda it: (1 if it.get("id") in protected else 0, _item_score(it, now_ts)), reverse=True)
         promoted = promoted[:MAX_PROMOTED_ITEMS]
 
     if len(candidates) > MAX_CANDIDATE_ITEMS:
-        candidates.sort(key=lambda it: float(it.get("last_seen_ts") or 0.0), reverse=True)
+        candidates.sort(
+            key=lambda it: (1 if it.get("id") in protected else 0, float(it.get("last_seen_ts") or 0.0)),
+            reverse=True,
+        )
         candidates = candidates[:MAX_CANDIDATE_ITEMS]
 
     return promoted + candidates
 
 
 def note_new_turn_and_check_trigger(chat_id: str, role: str, text: str) -> bool:
-    """在 append_turn 后轻量计数；仅在助手回复完一轮且累计满阈值、或用户显式说“记住”时返回 True。"""
-    if not DEEPEN_ENABLED:
+    """
+    在 append_turn 后轻量计数；默认关闭本地 4B 自动整理（AGY_MEMORY_AUTO_OLLAMA=0），
+    由云端一层一层助手通过 TIER1_SCHEMA.memory_note 亲自掌握小本本记录权。
+    """
+    if not DEEPEN_ENABLED or not AUTO_OLLAMA_DEEPEN:
         return False
     explicit_hit = role == "user" and matches_explicit_remember(text)
     with _MEM_LOCK:
@@ -369,12 +423,15 @@ def _run_memory_deepen_core(
     *,
     static_profile_card: str = "",
 ) -> dict[str, Any]:
+    if _is_deepen_in_backoff(chat_id):
+        return {"ok": False, "reason": "backoff_cooldown"}
 
     with _MEM_LOCK:
         store, ok_read = _load_store_unlocked()
         if not ok_read:
             return {"ok": False, "reason": "store_read_error"}
         bucket = _normalize_bucket(store.get(chat_id))
+        snap_epoch = int(bucket["epoch"])
         existing_items = list(bucket["items"])
 
     # 只取最近 14 条原话做增量提炼，避免反复刷旧消息导致同一条被无限重复加分
@@ -428,7 +485,10 @@ def _run_memory_deepen_core(
         num_ctx=8192,
     )
     if not isinstance(obj, dict):
+        fails = _record_deepen_failure(chat_id)
+        print(f"[mem-deepen-backoff] chat={chat_id} fails={fails}", flush=True)
         return {"ok": False, "reason": "ollama_failed"}
+    _clear_deepen_backoff(chat_id)
     ops = obj.get("ops")
     if not isinstance(ops, list):
         ops = []
@@ -439,6 +499,12 @@ def _run_memory_deepen_core(
         if not ok_read2:
             return {"ok": False, "reason": "store_write_read_error"}
         cur_bucket = _normalize_bucket(store.get(chat_id))
+        if int(cur_bucket["epoch"]) != snap_epoch:
+            print(
+                f"[mem-deepen-stale] chat={chat_id} epoch changed ({snap_epoch}->{cur_bucket['epoch']}), skip writeback",
+                flush=True,
+            )
+            return {"ok": False, "reason": "epoch_changed"}
         result = _apply_ops_to_bucket(cur_bucket, ops, now_ts=now_ts)
         store[chat_id] = cur_bucket
         _save_store_unlocked(store)
@@ -492,7 +558,7 @@ def render_deepened_memory_block(chat_id: str, max_chars: int = 1600) -> str:
     stable_lines: list[str] = []
     recent_lines: list[str] = []
     for it in promoted:
-        tag = f"x{it['count']}" + ("·必记" if it.get("explicit") else "")
+        tag = f"x{it['count']}" + ("·常驻" if it.get("explicit") else "")
         line = f"- {it['text']}（{tag}）"
         if it.get("category") == "recent":
             recent_lines.append(line)
@@ -518,7 +584,7 @@ def add_manual_memory(chat_id: str, text: str, category: str = "stable") -> tupl
         if not ok:
             return False, "小本本读取异常，暂未写入喵~"
         bucket = _normalize_bucket(store.get(chat_id))
-        sim = _find_similar_item(bucket["items"], clean, threshold=0.72)
+        sim = _find_similar_item(bucket["items"], clean, threshold=0.62)
         if sim is not None:
             sim["text"] = clean
             sim["count"] = max(PROMOTE_THRESHOLD, int(sim.get("count") or 1) + 1)
@@ -545,10 +611,58 @@ def add_manual_memory(chat_id: str, text: str, category: str = "stable") -> tupl
                 "updated_at": now_str,
             }
         )
-        bucket["items"] = _prune_items(bucket["items"], now_ts)
+        bucket["items"] = _prune_items(bucket["items"], now_ts, protected_ids={nid})
         store[chat_id] = bucket
         _save_store_unlocked(store)
     return True, f"好哒，已经牢牢写进小本本 [{nid}] 啦：{clean} (=^･ω･^=)"
+
+
+def record_tier1_memory_note(chat_id: str, text: str, category: str = "stable") -> tuple[bool, str]:
+    """
+    由云端一层一层助手亲自在小本本记下一条真正有价值的长期偏好/习惯/重要约定：
+    - 带相似度去重与频次加深，保护新写条目不被当轮误淘汰；
+    - 严控质量，过滤过短或空泛寒暄。
+    """
+    clean = " ".join((text or "").split()).strip()[:100]
+    if not _is_valid_fact_text(clean):
+        return False, ""
+    now_ts = time.time()
+    now_str = time.strftime("%m-%d %H:%M", time.localtime(now_ts))
+    with _MEM_LOCK:
+        store, ok = _load_store_unlocked(recover_corrupt=True)
+        if not ok:
+            return False, ""
+        bucket = _normalize_bucket(store.get(chat_id))
+        sim = _find_similar_item(bucket["items"], clean, threshold=0.62)
+        if sim is not None:
+            sim["text"] = clean
+            sim["count"] = max(PROMOTE_THRESHOLD, int(sim.get("count") or 1) + 1)
+            sim["status"] = "promoted"
+            sim["last_seen_ts"] = now_ts
+            sim["updated_at"] = now_str
+            store[chat_id] = bucket
+            _save_store_unlocked(store)
+            return True, str(sim["id"])
+
+        nid = f"m{bucket['next_id']}"
+        bucket["next_id"] = int(bucket["next_id"]) + 1
+        bucket["items"].append(
+            {
+                "id": nid,
+                "category": "recent" if category == "recent" else "stable",
+                "text": clean,
+                "count": PROMOTE_THRESHOLD,
+                "status": "promoted",
+                "explicit": False,
+                "created_ts": now_ts,
+                "last_seen_ts": now_ts,
+                "updated_at": now_str,
+            }
+        )
+        bucket["items"] = _prune_items(bucket["items"], now_ts, protected_ids={nid})
+        store[chat_id] = bucket
+        _save_store_unlocked(store)
+    return True, nid
 
 
 def delete_memory_item(chat_id: str, item_id: str) -> tuple[bool, str]:
@@ -571,6 +685,7 @@ def delete_memory_item(chat_id: str, item_id: str) -> tuple[bool, str]:
         if len(kept) == before:
             return False, f"小本本里没找到编号 {target} 喵~ 先发 /mem 看看编号吧。"
         bucket["items"] = kept
+        bucket["epoch"] = int(bucket.get("epoch") or 0) + 1
         store[chat_id] = bucket
         _save_store_unlocked(store)
     return True, f"已经从小本本撕掉 [{target}]：{removed_txt} 啦喵~"
@@ -581,8 +696,10 @@ def clear_deepened_memories(chat_id: str) -> str:
         store, ok = _load_store_unlocked(recover_corrupt=True)
         if not ok:
             return "小本本读取异常，暂未清空喵~"
+        prev = _normalize_bucket(store.get(chat_id))
         store[chat_id] = {
-            "next_id": 1,
+            "epoch": int(prev.get("epoch") or 0) + 1,
+            "next_id": max(1, int(prev.get("next_id") or 1)),
             "msgs_since_deepen": 0,
             "last_deepen_ts": 0.0,
             "last_deepen_at": "",
@@ -606,7 +723,7 @@ def get_deepened_memory_report(chat_id: str) -> str:
     candidates.sort(key=lambda it: float(it.get("last_seen_ts") or 0.0), reverse=True)
 
     lines = [
-        "=== 小猫的私聊记忆加深小本本 ===",
+        "=== 一层助手的私聊记忆加深小本本 ===",
         f"• 自动加深开关：{'开启' if DEEPEN_ENABLED else '关闭'}（每满 {DEEPEN_EVERY_MSGS} 条消息或说“记住”自动提炼，反复 ≥{PROMOTE_THRESHOLD} 次正式晋升）",
         f"• 已正式加深：{len(promoted)}/{MAX_PROMOTED_ITEMS} 条 | 观察候选池：{len(candidates)}/{MAX_CANDIDATE_ITEMS} 条",
         f"• 上次整理时间：{bucket.get('last_deepen_at') or '尚未触发'}",

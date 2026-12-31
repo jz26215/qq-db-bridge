@@ -49,22 +49,68 @@ def _run_subprocess_safe(
     *,
     timeout: float = 15.0,
 ) -> tuple[int, str, str, bool]:
-    """安全执行 adb / powershell 子进程，统一捕获超时与异常，返回 (rc, stdout, stderr, timed_out)。"""
+    """安全执行 adb / powershell 子进程，用 Popen + 后台排空防孙进程继承管道死锁，返回 (rc, stdout, stderr, timed_out)。"""
+    proc: subprocess.Popen | None = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        return proc.returncode, (proc.stdout or ""), (proc.stderr or ""), False
-    except subprocess.TimeoutExpired:
-        return -1, "", f"命令超时({timeout}s)", True
+        out_chunks: list[bytes] = []
+        err_chunks: list[bytes] = []
+
+        def _drain(stream, bucket: list[bytes]) -> None:
+            if stream is None:
+                return
+            try:
+                while True:
+                    chunk = stream.read(4096)
+                    if not chunk:
+                        break
+                    bucket.append(chunk)
+            except Exception:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # 仅杀直接子进程，不误杀全局 adb server 进程树
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+            t_out.join(timeout=1.5)
+            t_err.join(timeout=1.5)
+            return -1, "", f"命令超时({timeout}s)", True
+
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        out_str = b"".join(list(out_chunks)).decode("utf-8", errors="replace")
+        err_str = b"".join(list(err_chunks)).decode("utf-8", errors="replace")
+        return rc, out_str, err_str, False
     except Exception as exc:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
         return -1, "", f"命令异常: {exc}", False
 
 
@@ -186,13 +232,19 @@ class QQSender:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=18.0) as resp:
+            with urllib.request.urlopen(req, timeout=35.0) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             try:
                 data = json.loads(exc.read().decode("utf-8"))
             except Exception:
-                return None
+                # 收到 HTTP 错误说明请求已到达 daemon，禁止返回 None 触发 chroot 降级复读
+                self._last_chat = None
+                return {
+                    "ok": False,
+                    "state": "HANDOFF_UNKNOWN",
+                    "reason": f"DAEMON_HTTP_{exc.code}_READ_ERR_NO_RETRY",
+                }
         except (TimeoutError, socket.timeout):
             # 请求已发给守护进程但读取超时：可能已按回车发出，严禁返回 None 触发 chroot 降级重发导致复读
             self._last_chat = None
@@ -202,18 +254,24 @@ class QQSender:
                 "reason": "DAEMON_TIMEOUT_NO_RETRY",
             }
         except urllib.error.URLError as exc:
-            if isinstance(getattr(exc, "reason", None), (TimeoutError, socket.timeout)):
-                self._last_chat = None
-                return {
-                    "ok": False,
-                    "state": "HANDOFF_UNKNOWN",
-                    "reason": "DAEMON_TIMEOUT_NO_RETRY",
-                }
-            # 网络/端口不可达，返回 None 让上层无缝降级回 _send_mumu_chroot
-            return None
+            reason_obj = getattr(exc, "reason", None)
+            if isinstance(reason_obj, ConnectionRefusedError):
+                # 确认端口拒绝连接（请求未送达 daemon），允许无缝降级回 _send_mumu_chroot
+                return None
+            self._last_chat = None
+            return {
+                "ok": False,
+                "state": "HANDOFF_UNKNOWN",
+                "reason": "DAEMON_URL_ERR_NO_RETRY",
+            }
         except Exception:
-            # 网络/端口不可达，返回 None 让上层无缝降级回 _send_mumu_chroot
-            return None
+            # 读响应阶段发生连接重置/IncompleteRead/JSON 异常时可能已按回车发出，严禁降级复读
+            self._last_chat = None
+            return {
+                "ok": False,
+                "state": "HANDOFF_UNKNOWN",
+                "reason": "DAEMON_READ_ERR_NO_RETRY",
+            }
 
         if isinstance(data, dict) and data.get("ok") and data.get("ui") == "SENT_UI":
             self._last_chat = target_chat
@@ -328,6 +386,133 @@ class QQSender:
         self._last_chat = target_chat
         return {"ok": True, "ui": "SENT_UI", "mode": "mumu-chroot"}
 
+    def _send_one_mumu_locked(self, text: str, target_chat: str) -> dict:
+        """在已持有 self._lock 与跨进程 X11 锁的前提下发送单段文本。"""
+        used_noswitch = self._last_chat == target_chat
+        res = self._send_mumu_daemon(text, target_chat, noswitch=used_noswitch)
+        # 仅在“按回车之前”的前置 UI 失败（如 EMPTY_WHEN_PASTED / SCROT_EMPTY_FAILED）才允许清缓存切会话重试；
+        # 一旦返回 STILL_INPUT / DAEMON_TIMEOUT_NO_RETRY 等已按回车后的不确定态，严禁原地重发防复读！
+        safe_retry_reasons = {"EMPTY_WHEN_PASTED", "SCROT_EMPTY_FAILED"}
+        if res is not None and not res.get("ok") and used_noswitch:
+            reason = str(res.get("reason") or "")
+            if reason in safe_retry_reasons:
+                self._last_chat = None
+                used_noswitch = False
+                res = self._send_mumu_daemon(text, target_chat, noswitch=False)
+            else:
+                self._last_chat = None
+                print(
+                    f"[sender-no-retry] daemon 返回 {reason}（可能已按回车，防复读跳过重发） -> {target_chat}",
+                    flush=True,
+                )
+        if res is None:
+            # 守护进程不可达，自动平滑降级回传统 adb chroot 路径；同样严格走白名单重试防复读
+            res = self._send_mumu_chroot(text, target_chat)
+            if not res.get("ok") and used_noswitch:
+                reason = str(res.get("reason") or "")
+                if any(tok in reason for tok in safe_retry_reasons):
+                    self._last_chat = None
+                    used_noswitch = False
+                    res = self._send_mumu_chroot(text, target_chat)
+                else:
+                    self._last_chat = None
+                    print(
+                        f"[sender-no-retry] chroot 返回 {reason}（非明确前置失败，防复读跳过重发） -> {target_chat}",
+                        flush=True,
+                    )
+        return res
+
+    def send_chunks(
+        self,
+        chunks: list[str],
+        chat_name: str = "",
+        verify_fn: Callable[[str], bool] | None = None,
+        skip_verify: bool = False,
+        guard_outbound: bool = True,
+        already_sanitized: bool = False,
+        delay_sec: float = 0.55,
+    ) -> list[dict]:
+        """原子分段发送：在单次持锁内顺序发出全部分片，防止群聊/心跳插队，遇前置失败立即中止剩余分片。"""
+        target_chat = chat_name or self.default_chat
+        prepared: list[str] = []
+        for raw_c in chunks:
+            c = raw_c
+            if not already_sanitized:
+                c, was_blocked = safety_guard.guard_outbound_text(
+                    c, target=target_chat, enabled=guard_outbound
+                )
+                if was_blocked:
+                    print(f"[safety-outbound-blocked] target={target_chat}", flush=True)
+                c = sanitize_qq_display_text(c)
+            else:
+                c = (c or "").strip()
+            if c:
+                prepared.append(c)
+        if not prepared:
+            return [{"ok": False, "state": "ABORTED", "reason": "EMPTY_AFTER_SANITIZE"}]
+
+        results: list[dict] = []
+        with self._lock:
+            if self.mode == "dry-run":
+                for c in prepared:
+                    print(f"\n[QQ-SEND dry-run -> {target_chat or 'default'}]\n{c}\n", flush=True)
+                    results.append({"ok": True, "verified": False, "mode": "dry-run"})
+                return results
+            if self.mode != "mumu-chroot":
+                return [
+                    {
+                        "ok": False,
+                        "state": "ABORTED",
+                        "reason": f"未知 SENDER_MODE={self.mode}（仅支持 mumu-chroot / dry-run）",
+                    }
+                ]
+
+            with _acquire_x11_process_lock(timeout_sec=45.0) as locked:
+                if not locked:
+                    return [
+                        {
+                            "ok": False,
+                            "state": "ABORTED",
+                            "reason": "等待跨进程 X11 发送锁超时（另一个进程正在操作 QQ 窗口）",
+                        }
+                    ]
+                for idx, c in enumerate(prepared):
+                    res = self._send_one_mumu_locked(c, target_chat)
+                    results.append(res)
+                    if not res.get("ok"):
+                        # 任一前置分片发送失败立刻中止后续分片，防残缺续发
+                        break
+                    if idx + 1 < len(prepared) and delay_sec > 0:
+                        time.sleep(delay_sec)
+
+            # 仅对最后成功发出的分片做异步/同步回读校验
+            if results and results[-1].get("ok") and self.verify_db and not skip_verify and verify_fn is not None:
+                last_text = prepared[len(results) - 1]
+                if self.async_verify:
+                    def _bg_verify(expected_chat: str = target_chat, expected_text: str = last_text) -> None:
+                        for _ in range(12):
+                            time.sleep(0.5)
+                            if verify_fn(expected_text):
+                                return
+                        with self._lock:
+                            if self._last_chat == expected_chat:
+                                self._last_chat = None
+
+                    threading.Thread(target=_bg_verify, daemon=True).start()
+                    results[-1] = {**results[-1], "verified": "async"}
+                else:
+                    verified = False
+                    for _ in range(12):
+                        time.sleep(0.5)
+                        if verify_fn(last_text):
+                            verified = True
+                            break
+                    if not verified:
+                        self._last_chat = None
+                    results[-1] = {**results[-1], "verified": verified}
+
+        return results
+
     def send(
         self,
         text: str,
@@ -335,14 +520,18 @@ class QQSender:
         verify_fn: Callable[[str], bool] | None = None,
         skip_verify: bool = False,
         guard_outbound: bool = True,
+        already_sanitized: bool = False,
     ) -> dict:
         target_chat = chat_name or self.default_chat
-        text, was_blocked = safety_guard.guard_outbound_text(
-            text, target=target_chat, enabled=guard_outbound
-        )
-        if was_blocked:
-            print(f"[safety-outbound-blocked] target={target_chat}", flush=True)
-        text = sanitize_qq_display_text(text)
+        if not already_sanitized:
+            text, was_blocked = safety_guard.guard_outbound_text(
+                text, target=target_chat, enabled=guard_outbound
+            )
+            if was_blocked:
+                print(f"[safety-outbound-blocked] target={target_chat}", flush=True)
+            text = sanitize_qq_display_text(text)
+        else:
+            text = (text or "").strip()
         if not text:
             return {"ok": False, "state": "ABORTED", "reason": "EMPTY_AFTER_SANITIZE"}
         with self._lock:
@@ -350,7 +539,6 @@ class QQSender:
                 print(f"\n[QQ-SEND dry-run -> {target_chat or 'default'}]\n{text}\n", flush=True)
                 return {"ok": True, "verified": False, "mode": "dry-run"}
 
-            used_noswitch = self.mode == "mumu-chroot" and self._last_chat == target_chat
             if self.mode == "mumu-chroot":
                 with _acquire_x11_process_lock(timeout_sec=45.0) as locked:
                     if not locked:
@@ -359,37 +547,7 @@ class QQSender:
                             "state": "ABORTED",
                             "reason": "等待跨进程 X11 发送锁超时（另一个进程正在操作 QQ 窗口）",
                         }
-                    res = self._send_mumu_daemon(text, target_chat, noswitch=used_noswitch)
-                    # 仅在“按回车之前”的前置 UI 失败（如 EMPTY_WHEN_PASTED / SCROT_EMPTY_FAILED）才允许清缓存切会话重试；
-                    # 一旦返回 STILL_INPUT / DAEMON_TIMEOUT_NO_RETRY 等已按回车后的不确定态，严禁原地重发防复读！
-                    safe_retry_reasons = {"EMPTY_WHEN_PASTED", "SCROT_EMPTY_FAILED"}
-                    if res is not None and not res.get("ok") and used_noswitch:
-                        reason = str(res.get("reason") or "")
-                        if reason in safe_retry_reasons:
-                            self._last_chat = None
-                            used_noswitch = False
-                            res = self._send_mumu_daemon(text, target_chat, noswitch=False)
-                        else:
-                            self._last_chat = None
-                            print(
-                                f"[sender-no-retry] daemon 返回 {reason}（可能已按回车，防复读跳过重发） -> {target_chat}",
-                                flush=True,
-                            )
-                    if res is None:
-                        # 守护进程不可达，自动平滑降级回传统 adb chroot 路径；同样严格走白名单重试防复读
-                        res = self._send_mumu_chroot(text, target_chat)
-                        if not res.get("ok") and used_noswitch:
-                            reason = str(res.get("reason") or "")
-                            if any(tok in reason for tok in safe_retry_reasons):
-                                self._last_chat = None
-                                used_noswitch = False
-                                res = self._send_mumu_chroot(text, target_chat)
-                            else:
-                                self._last_chat = None
-                                print(
-                                    f"[sender-no-retry] chroot 返回 {reason}（非明确前置失败，防复读跳过重发） -> {target_chat}",
-                                    flush=True,
-                                )
+                    res = self._send_one_mumu_locked(text, target_chat)
                     if not res.get("ok"):
                         return res
             else:
