@@ -134,3 +134,5 @@ See [`docs/05-risks-and-limits.md`](docs/05-risks-and-limits.md).
 ## License
 
 Code under MIT; docs under CC BY 4.0. For personal learning and self-hosting only. The authors are not responsible for account bans or data loss.
+
+> **AI Assistance Disclosure**: Parts of the code, architecture documentation, and automated verification scripts in this repository were drafted and refactored with AI coding assistants (including Gemini / Antigravity) under human review and local testing.

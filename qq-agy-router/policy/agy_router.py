@@ -48,6 +48,7 @@ from core.proc_utils import (
     safe_int as _safe_int,
 )
 from policy import private_memory_deepener as _mem_deepener
+from policy import private_persona as _persona_mgr
 from policy.private_context import (
     CONTEXT_FILE,
     MAX_CONTEXT_CHARS,
@@ -280,13 +281,35 @@ TIER1_SCHEMA = json.dumps(
             "memory_note": {
                 "type": "string",
                 "description": (
-                    "可选：小本本记录权在你手里！仅当用户本轮明确透露了值得长期记住的稳定偏好、性格习惯、重要约定或关键进展时，"
-                    "用1句简洁自然的话写在这里（如 '喜欢看兴趣作品向漫画/同人'、'已拒掉北京SMC实习岗'）；"
-                    "严禁记录精确到小时/分钟的一次性流水账起居注，也严禁记临时寒暄，95%的普通闲聊请直接留空字符串"
+                    "可选：小本本记录权在你手里！槽位有限且珍贵，仅当用户本轮明确透露了值得长期记住的核心情感默契、专属梗、审美偏好或习惯约定时，"
+                    "用1句简洁自然的话写在这里（如 '喜欢看清爽日系二次元纯爱兴趣作品作品'）；"
+                    "严禁记录偏静态个人档案（如生日、证书履历、学科成绩、历史面试避雷等，这些归个人底卡管），也严禁记一次性流水账或临时寒暄，95%的普通闲聊请直接留空字符串"
+                ),
+            },
+            "memory_delete": {
+                "type": "string",
+                "description": (
+                    "可选：小本本橡皮擦！当小本本里某条临时待办/近况已经办完、过期、或用户明确让你忘掉/删掉时，"
+                    "精确填写对应方括号编号（如 'm14'，多个用逗号分隔如 'm14,m15'）将其划掉；"
+                    "绝不随意删除长期核心喜好与固定约定，平时无需删除请留空字符串"
+                ),
+            },
+            "mood_note": {
+                "type": "string",
+                "description": (
+                    "可选：第3层短周期心境余温（几小时会自动淡去）。仅当你此刻因刚聊的事产生了明显情绪余温（如被夸得超开心、被逗急了有点气鼓鼓、替他抱不平等）时，"
+                    "用1句≤35字的自然口语写下来；平淡日常请留空字符串"
+                ),
+            },
+            "persona_note": {
+                "type": "string",
+                "description": (
+                    "可选：第2层慢演化相处性格感悟（软参考，非死规矩）。98%的普通聊天请必须留空字符串！"
+                    "只有当你觉得自己在和他的长期相处中，真切长出了某个新的小习惯或相处脾气时，才用1句自然的话写在这里，交给系统慢沉淀"
                 ),
             },
         },
-        "required": ["action", "reply", "memory_target", "task_brief", "sticker", "memory_note"],
+        "required": ["action", "reply", "memory_target", "task_brief", "sticker", "memory_note", "memory_delete", "mood_note", "persona_note"],
         "additionalProperties": False,
     },
     ensure_ascii=False,
@@ -396,6 +419,9 @@ def _parse_tier1_json(raw: str) -> dict[str, str]:
             "task_brief": str(obj.get("task_brief", "")).strip(),
             "sticker": str(obj.get("sticker", "")).strip(),
             "memory_note": str(obj.get("memory_note", "")).strip(),
+            "memory_delete": str(obj.get("memory_delete", "")).strip(),
+            "mood_note": str(obj.get("mood_note", "")).strip(),
+            "persona_note": str(obj.get("persona_note", "")).strip(),
         }
     fallback_text = (raw or "").strip()
     # 若兜底原文看起来像损坏的内部路由 JSON 或权限拦截审计串，严禁原样漏发给用户
@@ -408,6 +434,9 @@ def _parse_tier1_json(raw: str) -> dict[str, str]:
         "task_brief": "",
         "sticker": "",
         "memory_note": "",
+        "memory_delete": "",
+        "mood_note": "",
+        "persona_note": "",
     }
 
 
@@ -593,11 +622,11 @@ def _is_explicit_review_request(
 
 
 class TwoTierAgyRouter:
-    """管理员私聊三级 Antigravity 路由器：Tier 1 (helium-medium) -> Tier 2 (neon-medium) / Tier 3 审查专用 (neon-xhigh)。"""
+    """管理员私聊三级 Antigravity 路由器：Tier 1 (neon-low) -> Tier 2 (neon-medium) / Tier 3 审查专用 (neon-xhigh)。"""
 
     def __init__(self) -> None:
-        self.tier1_model = os.environ.get("AGY_TIER1_MODEL", "gemini-helium-medium")
-        self.tier1_effort = resolve_model_effort(self.tier1_model, "AGY_TIER1_EFFORT", "medium")
+        self.tier1_model = os.environ.get("AGY_TIER1_MODEL", "gemini-4-neon-low")
+        self.tier1_effort = resolve_model_effort(self.tier1_model, "AGY_TIER1_EFFORT", "low")
         self.tier2_model = os.environ.get("AGY_TIER2_MODEL", "gemini-4-neon-medium")
         self.tier2_effort = resolve_model_effort(self.tier2_model, "AGY_TIER2_EFFORT", "medium")
         self.tier3_model = os.environ.get("AGY_TIER3_MODEL", "gemini-4-neon-xhigh")
@@ -1007,7 +1036,8 @@ class TwoTierAgyRouter:
             deepened_mem = _mem_deepener.render_deepened_memory_block(chat_id)
             deepened_block = (
                 "【小本本（仅供了解平时喜好的软参考，绝非死命令！用户当场明确提出的要求永远最高优先——"
-                "只要他此刻明确让你怎么干、或不想按小本本习惯来，直接灵活越过小本本听他当场的话，绝不死脑筋照本宣科）】\n"
+                "只要他此刻明确让你怎么干、或不想按小本本习惯来，直接灵活越过小本本听他当场的话，绝不死脑筋照本宣科；"
+                "若其中某条临时待办/近况已经办完或过期，可直接在 memory_delete 字段填对应 m编号 将其划掉）】\n"
                 f"{deepened_mem}\n\n"
                 if deepened_mem
                 else ""
@@ -1027,6 +1057,7 @@ class TwoTierAgyRouter:
                 if sticker_parts
                 else "【可用本地表情包列表】暂无（sticker 字段请留空字符串）\n\n"
             )
+            persona_block = _persona_mgr.render_persona_block(chat_id)
             handoff_recent = _strip_trailing_current_user(
                 get_recent_context(chat_id, max_turns=30, max_chars=16000, include_summary=True)
             )
@@ -1037,6 +1068,7 @@ class TwoTierAgyRouter:
                 "2. 用户真的难受、焦虑低落需要深度安慰（调取 user/emotional_anchor_and_comfort_guide.md），或需要核对某份记忆全文细节 -> action='recall'，在 memory_target 填对应记忆 ID 或关键词。\n"
                 "3. 用户要在本机动手干活（写改代码、查改本地文件、跑命令、画图生图、深度调研） -> action='escalate'，reply 给一句轻快的猫娘接单话，task_brief 写清任务。\n\n"
                 f"{tier1_persona}"
+                f"{persona_block}"
                 f"{profile_block}"
                 f"{deepened_block}"
                 f"{sticker_block}"
@@ -1101,9 +1133,12 @@ class TwoTierAgyRouter:
                     if priv_stickers_now
                     else ""
                 )
+                mood_now = _persona_mgr.get_active_mood_line(chat_id)
+                mood_hint = f"【当前心境余温】{mood_now}\n" if mood_now else ""
                 resume_prompt = (
                     f"【当前时间】{now_clock}\n"
                     f"{task_hint}"
+                    f"{mood_hint}"
                     f"{priv_sticker_hint}"
                     f"{sync_block}"
                     f"{quote_block}"
@@ -1190,11 +1225,28 @@ class TwoTierAgyRouter:
                     # 换新/切模后未拿到新 cid 时清理旧满轮/旧模型残留
                     _clear_tier1_session(chat_id, bump_epoch=False)
 
+            epoch_intact = _get_tier1_session(chat_id).get("epoch", 0) == snap_epoch
+            mem_del_raw = decision.get("memory_delete", "").strip()
+            if mem_del_raw and epoch_intact:
+                del_ids = re.findall(r"m\d+", mem_del_raw, flags=re.IGNORECASE)
+                for did in list(dict.fromkeys(x.lower() for x in del_ids))[:4]:
+                    ok_md, md_msg = _mem_deepener.delete_memory_item(chat_id, did)
+                    if ok_md:
+                        print(f"[tier1-mem-del] chat={chat_id} id={did} ({md_msg[:50]})", flush=True)
             mem_note = decision.get("memory_note", "").strip()
-            if mem_note and _get_tier1_session(chat_id).get("epoch", 0) == snap_epoch:
+            if mem_note and epoch_intact:
                 ok_mn, mn_id = _mem_deepener.record_tier1_memory_note(chat_id, mem_note)
                 if ok_mn:
                     print(f"[tier1-mem-note] chat={chat_id} id={mn_id} note={mem_note[:50]}", flush=True)
+            mood_note = decision.get("mood_note", "").strip()
+            if mood_note and epoch_intact:
+                if _persona_mgr.update_recent_mood(chat_id, mood_note):
+                    print(f"[tier1-mood-note] chat={chat_id} mood={mood_note[:50]}", flush=True)
+            persona_note = decision.get("persona_note", "").strip()
+            if persona_note and epoch_intact:
+                ok_pn, pn_id = _persona_mgr.record_evolving_trait(chat_id, persona_note)
+                if ok_pn:
+                    print(f"[tier1-persona-note] chat={chat_id} id={pn_id} trait={persona_note[:50]}", flush=True)
 
             if decision["action"] == "reply":
                 reply_text = decision["reply"]

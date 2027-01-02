@@ -33,9 +33,9 @@ UBUNTU_ROOTFS = (
 QQ_DATA_ROOT = (
     os.environ.get(
         "QQ_DATA_ROOT",
-        "/root/.config/QQ/nt_qq_YOUR_NTQQ_HASH/nt_data",
+        "/root/.config/QQ/nt_qq_73ec1e4435db5f7556d854985cf9b38b/nt_data",
     ).strip()
-    or "/root/.config/QQ/nt_qq_YOUR_NTQQ_HASH/nt_data"
+    or "/root/.config/QQ/nt_qq_73ec1e4435db5f7556d854985cf9b38b/nt_data"
 )
 DAEMON_PORT = int(os.environ.get("QQ_BRIDGE_PORT", "18765"))
 DAEMON_URL = f"http://127.0.0.1:{DAEMON_PORT}"
@@ -66,12 +66,14 @@ def discover_adb_target(force_refresh: bool = False) -> tuple[str, str]:
             try:
                 proc = subprocess.run(
                     [mgr, "info", "-v", "all"],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
                     timeout=8,
                     check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 info = json.loads(proc.stdout)
                 inst = info.get(target_idx) if isinstance(info, dict) else None
@@ -100,10 +102,12 @@ def ensure_adb_connected(adb: str, serial: str) -> None:
     try:
         subprocess.run(
             [adb, "connect", serial],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=8,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired:
         pass
@@ -128,10 +132,12 @@ def ensure_daemon_forward(force: bool = False) -> bool:
             try:
                 proc = subprocess.run(
                     [adb, "-s", serial, "forward", f"tcp:{DAEMON_PORT}", f"tcp:{DAEMON_PORT}"],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=6,
                     check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if proc.returncode == 0:
                     _FORWARD_READY = True
@@ -273,12 +279,14 @@ def pull_qq_image(image_file: str, dest_dir: Path, attempts: int = 4) -> Path | 
         try:
             proc = subprocess.run(
                 [adb, "-s", serial, "shell", find_cmd],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=12,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             candidates = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip().startswith("/")]
         except subprocess.TimeoutExpired:
@@ -392,15 +400,24 @@ def _pull_remote_file(
         )
         if st_proc.returncode != 0:
             return None
-        mv_proc = subprocess.run([adb, "-s", serial, "shell", mv_cmd], capture_output=True, timeout=15, check=False)
+        mv_proc = subprocess.run(
+            [adb, "-s", serial, "shell", mv_cmd],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=15,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         if mv_proc.returncode != 0:
             return None
         pull = subprocess.run(
             [adb, "-s", serial, "pull", tmp_remote, str(local_out)],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout_sec,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if pull.returncode == 0 and local_out.exists() and local_out.stat().st_size > 0:
             return local_out
@@ -411,9 +428,11 @@ def _pull_remote_file(
         try:
             subprocess.run(
                 [adb, "-s", serial, "shell", f"su -c 'rm -f \"{tmp_remote}\" \"{stage_on_android}\"'"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=8,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except subprocess.TimeoutExpired:
             pass
@@ -601,12 +620,14 @@ def read_window_mumu(limit: int = 80) -> list[dict]:
     try:
         proc = subprocess.run(
             [adb, "-s", serial, "shell", shell_cmd],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=20,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired:
         proc = subprocess.CompletedProcess(args=[], returncode=124, stdout="", stderr="adb qqdb.sh timeout")
@@ -617,12 +638,14 @@ def read_window_mumu(limit: int = 80) -> list[dict]:
         try:
             proc = subprocess.run(
                 [adb, "-s", serial, "shell", shell_cmd],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=20,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f"mumu qqdb.sh timeout after reconnect: {exc}") from exc

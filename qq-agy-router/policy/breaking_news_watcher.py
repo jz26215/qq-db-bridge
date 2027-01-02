@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import Any, Callable
 
 from core.agy_runner import STATE_DIR, as_bool, call_ollama_json
@@ -426,6 +427,7 @@ def get_radar_status_report() -> str:
         f"• 开关状态：{'开启' if enabled else '关闭'}\n"
         f"• 巡逻频率：每 {RADAR_INTERVAL_SEC // 60} 分钟（仅 08:30~23:30 活跃时段，平时无大瓜绝对静音）\n"
         f"• 触发红线：本地 4B 铁血打分 ≥ {RADAR_THRESHOLD_SCORE} 分（今日已推 {pushed_cnt}/{RADAR_DAILY_PUSH_CAP} 次）\n"
+        f"• 识趣静音锁：停聊满 {CHAT_QUIET_WINDOW_SEC} 秒后自动巡逻/推送\n"
         f"• 上次巡逻：{seen_data.get('last_scan_at') or '尚未巡逻'} | 已去重条目：{len(seen_data.get('seen_ids', []))} 条\n"
         "用法：`/radar on` 开启 | `/radar off` 关闭 | `/radar now` 立刻手动巡逻一次"
     )
@@ -435,13 +437,60 @@ def start_radar_background_thread(
     on_breaking_news: Callable[[str, str], None],
     *,
     initial_delay_sec: float = 120.0,
+    is_quiet_fn: Callable[[], bool] | None = None,
 ) -> threading.Thread:
-    """启动后台静默巡逻守护线程；仅当命中 >=90 分顶级大瓜时回调 on_breaking_news(headline, push_text)。"""
+    """启动后台静默巡逻守护线程；仅当命中 >=90 分顶级大瓜且管理员私聊已安静时回调 on_breaking_news。"""
+    quiet_checker = is_quiet_fn or is_admin_chat_quiet
 
     def _loop() -> None:
         time.sleep(max(10.0, initial_delay_sec))
+        defer_logged_mtime: float | None = None
+        last_defer_log_ts = 0.0
         while True:
             try:
+                # 开关关闭、非活跃时段或已达今日上限时直接进入下轮休眠，绝不误刷 [radar-defer]
+                if not is_radar_enabled() or not is_within_active_hours():
+                    defer_logged_mtime = None
+                    time.sleep(RADAR_INTERVAL_SEC)
+                    continue
+                seen_data, _ = _load_seen_store()
+                today_str = time.strftime("%Y-%m-%d")
+                pushed_cnt = (
+                    int(seen_data.get("pushed_today_count") or 0)
+                    if seen_data.get("pushed_today_date") == today_str
+                    else 0
+                )
+                if pushed_cnt >= RADAR_DAILY_PUSH_CAP:
+                    defer_logged_mtime = None
+                    time.sleep(RADAR_INTERVAL_SEC)
+                    continue
+
+                if not quiet_checker():
+                    _, idle_sec, rem_sec, ctx_mtime = get_admin_chat_quiet_status()
+                    now_m = time.monotonic()
+                    # 同一轮安静等待期内仅打印一次清晰进度；仅当有新对话刷新 mtime 且间隔 >=60s 时才再次提示
+                    if defer_logged_mtime is None or (
+                        ctx_mtime != defer_logged_mtime and (now_m - last_defer_log_ts) >= 60.0
+                    ):
+                        defer_logged_mtime = ctx_mtime
+                        last_defer_log_ts = now_m
+                        if rem_sec > 0:
+                            print(
+                                f"[radar-defer] 管理员私聊刚有互动（已安静 {int(idle_sec)}s / 需满 {CHAT_QUIET_WINDOW_SEC}s），"
+                                f"暂缓后台大瓜巡逻（非 AI 日报），预计 {int(rem_sec) + 1}s 后自动恢复",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                "[radar-defer] 管理员私聊当前有回复在途/防抖合批中，"
+                                "暂缓后台大瓜巡逻（非 AI 日报），稍后自动恢复",
+                                flush=True,
+                            )
+                    wait_sec = min(60.0, max(5.0, rem_sec + 1.0)) if rem_sec > 0 else 10.0
+                    time.sleep(wait_sec)
+                    continue
+
+                defer_logged_mtime = None
                 res = run_radar_scan(manual=False)
                 if res.get("ok") and res.get("should_push") and res.get("push_text"):
                     print(
@@ -465,6 +514,45 @@ def start_radar_background_thread(
 
 DAILY_SCOUT_REPORT_FILE = STATE_DIR / "daily_scout_report.md"
 DAILY_SCOUT_SEEN_FILE = STATE_DIR / "daily_scout_report_seen.json"
+SLIDING_CONTEXT_FILE = STATE_DIR / "sliding_context.json"
+CHAT_QUIET_WINDOW_SEC = env_int("RADAR_CHAT_QUIET_SEC", 60, minimum=0)
+_LAST_DEFER_LOG_TS = 0.0
+_LAST_DEFER_REPORT_HASH = ""
+_LAST_DEFER_CTX_MTIME: float | None = None
+
+
+def get_admin_chat_quiet_status(
+    *,
+    quiet_sec: int | None = None,
+    context_file: Path | None = None,
+) -> tuple[bool, float, float, float]:
+    """
+    返回管理员私聊安静锁状态四元组：(is_quiet, idle_sec, remaining_sec, ctx_mtime)。
+    """
+    win = CHAT_QUIET_WINDOW_SEC if quiet_sec is None else max(0, int(quiet_sec))
+    ctx_path = context_file or SLIDING_CONTEXT_FILE
+    if win <= 0 or not ctx_path.exists():
+        return True, float(win), 0.0, 0.0
+    try:
+        mtime = float(ctx_path.stat().st_mtime)
+        idle = max(0.0, time.time() - mtime)
+        rem = max(0.0, float(win) - idle)
+        return idle >= win, idle, rem, mtime
+    except OSError:
+        return True, float(win), 0.0, 0.0
+
+
+def is_admin_chat_quiet(
+    *,
+    quiet_sec: int | None = None,
+    context_file: Path | None = None,
+) -> bool:
+    """
+    识趣静音锁：检查管理员私聊是否已安静超过 quiet_sec（默认 60 秒 / 1 分钟）。
+    若最近刚有互动（sliding_context.json 刚被更新），返回 False 暂缓自动汇报，绝不打断热聊。
+    """
+    ok, _, _, _ = get_admin_chat_quiet_status(quiet_sec=quiet_sec, context_file=context_file)
+    return ok
 
 
 def _compute_file_sha256(content: str) -> str:
@@ -477,12 +565,15 @@ def check_daily_scout_report_once(
     report_file: Path | None = None,
     seen_file: Path | None = None,
     min_settle_sec: float = 2.0,
+    is_quiet_fn: Callable[[], bool] | None = None,
 ) -> bool:
     """
     检查 daily_scout_report.md 是否有新内容：
     - 首次运行若 seen_file 不存在但 report_file 已存在，静默记录当前基线哈希，防重启复读旧日报；
-    - 内容哈希变化且文件写入静默 >= min_settle_sec 后触发回调，回调成功后再持久化新哈希。
+    - 内容哈希变化且文件写入静默 >= min_settle_sec 后，先检查识趣静音锁（热聊中则不更新哈希并暂缓推送），
+      待聊天安静后再触发回调并持久化新哈希。
     """
+    global _LAST_DEFER_LOG_TS, _LAST_DEFER_REPORT_HASH, _LAST_DEFER_CTX_MTIME
     rpath = report_file or DAILY_SCOUT_REPORT_FILE
     spath = seen_file or DAILY_SCOUT_SEEN_FILE
     if not rpath.exists():
@@ -510,7 +601,34 @@ def check_daily_scout_report_once(
     if cur_hash == last_hash:
         return False
 
+    quiet_checker = is_quiet_fn or is_admin_chat_quiet
+    if not quiet_checker():
+        _, idle_sec, rem_sec, ctx_mtime = get_admin_chat_quiet_status()
+        now_m = time.monotonic()
+        # 同一份新日报在同一轮安静等待期内仅打印一次清晰倒计时，避免每 60s 刷屏误导
+        same_wait = (_LAST_DEFER_REPORT_HASH == cur_hash and _LAST_DEFER_CTX_MTIME == ctx_mtime)
+        if not same_wait and (
+            _LAST_DEFER_REPORT_HASH != cur_hash or (now_m - _LAST_DEFER_LOG_TS) >= 60.0
+        ):
+            _LAST_DEFER_LOG_TS = now_m
+            _LAST_DEFER_REPORT_HASH = cur_hash
+            _LAST_DEFER_CTX_MTIME = ctx_mtime
+            if rem_sec > 0:
+                print(
+                    f"[daily-scout-defer] 检测到新 AI 日报，管理员私聊已安静 {int(idle_sec)}s / 需满 {CHAT_QUIET_WINDOW_SEC}s，"
+                    f"暂缓推送预计 {int(rem_sec) + 1}s 后自动发出",
+                    flush=True,
+                )
+            else:
+                print(
+                    "[daily-scout-defer] 检测到新 AI 日报，但管理员私聊当前有回复在途/防抖合批中，暂缓推送待空闲后自动发出",
+                    flush=True,
+                )
+        return False
+
     on_new_report(content)
+    _LAST_DEFER_REPORT_HASH = ""
+    _LAST_DEFER_CTX_MTIME = None
     atomic_write_json(spath, {"last_hash": cur_hash, "updated_at": time.strftime("%m-%d %H:%M:%S")})
     return True
 
@@ -519,13 +637,14 @@ def start_daily_scout_report_watcher(
     on_new_report: Callable[[str], None],
     *,
     poll_interval_sec: float = 30.0,
+    is_quiet_fn: Callable[[], bool] | None = None,
 ) -> threading.Thread:
     """后台监听 state/daily_scout_report.md 更新，定时巡逻写盘后自动分段推送至管理员 QQ 并同步一层助手。"""
 
     def _loop() -> None:
         while True:
             try:
-                pushed = check_daily_scout_report_once(on_new_report)
+                pushed = check_daily_scout_report_once(on_new_report, is_quiet_fn=is_quiet_fn)
                 if pushed:
                     print("[daily-scout-push] 已自动将最新多平台 AI 日报推送至管理员 QQ", flush=True)
             except Exception as exc:

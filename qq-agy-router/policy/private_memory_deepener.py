@@ -127,6 +127,110 @@ def _save_store_unlocked(store: dict[str, dict[str, Any]]) -> bool:
         return False
 
 
+def _parse_slot(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val >= 1 else None
+    s = str(val).strip()
+    if s.startswith("#"):
+        s = s[1:].strip()
+    if s.isdigit():
+        num = int(s)
+        return num if num >= 1 else None
+    return None
+
+
+def _id_sort_num(item_id: Any) -> int:
+    m = re.fullmatch(r"m(\d+)", str(item_id or "").strip().lower())
+    return int(m.group(1)) if m else 999999
+
+
+def _promoted_sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
+    slot_num = _parse_slot(item.get("slot"))
+    return (
+        slot_num if slot_num is not None else 999999,
+        _id_sort_num(item.get("id")),
+        str(item.get("id") or ""),
+    )
+
+
+def _alloc_free_slot(items: list[dict[str, Any]], *, max_slots: int = MAX_PROMOTED_ITEMS) -> int:
+    """分配最小未占用的正整数槽位号（删除后的空位优先被新条目复用）。"""
+    used = {
+        s
+        for it in items
+        if it.get("status") == "promoted"
+        for s in (_parse_slot(it.get("slot")),)
+        if s is not None
+    }
+    slot = 1
+    while slot in used:
+        slot += 1
+    return slot
+
+
+def _reconcile_promoted_slots(items: list[dict[str, Any]], *, max_slots: int = MAX_PROMOTED_ITEMS) -> None:
+    """
+    确保所有 promoted 条目拥有唯一且尽量落在 1..max_slots 内的稳定 slot 编号，
+    candidate 条目不占槽位（slot=None）；已有合法且不冲突的 slot 原样保留不乱跳。
+    """
+    used: set[int] = set()
+    need_assign: list[dict[str, Any]] = []
+    for it in items:
+        if it.get("status") != "promoted":
+            it["slot"] = None
+            continue
+        s = _parse_slot(it.get("slot"))
+        if s is not None and 1 <= s <= max_slots and s not in used:
+            it["slot"] = s
+            used.add(s)
+        else:
+            need_assign.append(it)
+
+    next_free = 1
+    for it in need_assign:
+        while next_free in used:
+            next_free += 1
+        it["slot"] = next_free
+        used.add(next_free)
+
+
+def _format_free_slots(used_slots: set[int], max_slots: int = MAX_PROMOTED_ITEMS) -> str:
+    free = [s for s in range(1, max_slots + 1) if s not in used_slots]
+    if not free:
+        return "无（已满）"
+    ranges: list[str] = []
+    start = prev = free[0]
+    for s in free[1:]:
+        if s == prev + 1:
+            prev = s
+        else:
+            ranges.append(f"#{start}~#{prev}" if prev > start else f"#{start}")
+            start = prev = s
+    ranges.append(f"#{start}~#{prev}" if prev > start else f"#{start}")
+    return ", ".join(ranges)
+
+
+def _calc_slot_stats(items: list[dict[str, Any]], *, max_slots: int = MAX_PROMOTED_ITEMS) -> dict[str, Any]:
+    promoted = [it for it in items if it.get("status") == "promoted"]
+    used_slots = {
+        s
+        for it in promoted
+        for s in (_parse_slot(it.get("slot")),)
+        if s is not None and 1 <= s <= max_slots
+    }
+    used_count = len(promoted)
+    free_slots = [s for s in range(1, max_slots + 1) if s not in used_slots]
+    return {
+        "used": used_count,
+        "limit": max_slots,
+        "free_count": max(0, max_slots - used_count),
+        "free_slots": free_slots,
+        "free_slots_text": _format_free_slots(used_slots, max_slots),
+    }
+
+
 def _normalize_bucket(raw: Any) -> dict[str, Any]:
     b = dict(raw) if isinstance(raw, dict) else {}
     items_raw = b.get("items")
@@ -155,6 +259,7 @@ def _normalize_bucket(raw: Any) -> dict[str, Any]:
             items.append(
                 {
                     "id": iid,
+                    "slot": _parse_slot(it.get("slot")) if status == "promoted" else None,
                     "category": cat,
                     "text": txt,
                     "count": cnt,
@@ -165,6 +270,10 @@ def _normalize_bucket(raw: Any) -> dict[str, Any]:
                     "updated_at": str(it.get("updated_at") or time.strftime("%m-%d %H:%M", time.localtime(last_seen_ts))),
                 }
             )
+    _reconcile_promoted_slots(items, max_slots=MAX_PROMOTED_ITEMS)
+    promoted = sorted([it for it in items if it.get("status") == "promoted"], key=_promoted_sort_key)
+    candidates = [it for it in items if it.get("status") != "promoted"]
+    items = promoted + candidates
     next_id = max(int(b.get("next_id") or 1), max_num + 1)
     return {
         "epoch": max(0, int(b.get("epoch") or 0)),
@@ -239,7 +348,11 @@ def _prune_items(
         )
         candidates = candidates[:MAX_CANDIDATE_ITEMS]
 
-    return promoted + candidates
+    kept = promoted + candidates
+    _reconcile_promoted_slots(kept, max_slots=MAX_PROMOTED_ITEMS)
+    kept_promoted = sorted([it for it in kept if it.get("status") == "promoted"], key=_promoted_sort_key)
+    kept_candidates = [it for it in kept if it.get("status") != "promoted"]
+    return kept_promoted + kept_candidates
 
 
 def note_new_turn_and_check_trigger(chat_id: str, role: str, text: str) -> bool:
@@ -320,6 +433,8 @@ def _apply_ops_to_bucket(
                 target["explicit"] = True
             if target["explicit"] or target["count"] >= PROMOTE_THRESHOLD:
                 target["status"] = "promoted"
+                if _parse_slot(target.get("slot")) is None:
+                    target["slot"] = _alloc_free_slot(items)
                 if not was_promoted:
                     newly_promoted.append(target["text"])
             reinforced_texts.append(target["text"])
@@ -351,6 +466,8 @@ def _apply_ops_to_bucket(
                     sim_item["text"] = txt
                 if sim_item["explicit"] or sim_item["count"] >= PROMOTE_THRESHOLD:
                     sim_item["status"] = "promoted"
+                    if _parse_slot(sim_item.get("slot")) is None:
+                        sim_item["slot"] = _alloc_free_slot(items)
                     if not was_promoted:
                         newly_promoted.append(sim_item["text"])
                 reinforced_texts.append(sim_item["text"])
@@ -362,6 +479,7 @@ def _apply_ops_to_bucket(
             status = "promoted" if explicit else "candidate"
             new_item = {
                 "id": nid,
+                "slot": _alloc_free_slot(items) if status == "promoted" else None,
                 "category": cat,
                 "text": txt,
                 "count": init_cnt,
@@ -541,31 +659,51 @@ def trigger_memory_deepen_async(
     threading.Thread(target=_job, name=f"mem-deepen-{chat_id[:8]}", daemon=True).start()
 
 
+def get_memory_quota_summary(chat_id: str) -> dict[str, Any]:
+    """返回指定会话小本本的槽位占用统计（供 /ctx 等状态接口复用）。"""
+    with _MEM_LOCK:
+        store, ok = _load_store_unlocked()
+        if not ok:
+            return {
+                "used": 0,
+                "limit": MAX_PROMOTED_ITEMS,
+                "free_count": MAX_PROMOTED_ITEMS,
+                "free_slots": list(range(1, MAX_PROMOTED_ITEMS + 1)),
+                "free_slots_text": _format_free_slots(set(), MAX_PROMOTED_ITEMS),
+            }
+        bucket = _normalize_bucket(store.get(chat_id))
+    return _calc_slot_stats(bucket["items"], max_slots=MAX_PROMOTED_ITEMS)
+
+
 def render_deepened_memory_block(chat_id: str, max_chars: int = 1600) -> str:
-    """渲染已晋升的长期加深记忆块，供 Tier-1 首轮建链 / 120 轮换新时注入系统上下文。"""
+    """渲染已晋升的长期加深记忆块（带稳定 slot 编号与空位余量），供 Tier-1 建链/换新时注入。"""
     with _MEM_LOCK:
         store, ok = _load_store_unlocked()
         if not ok:
             return ""
         bucket = _normalize_bucket(store.get(chat_id))
 
-    now_ts = time.time()
     promoted = [it for it in bucket["items"] if it.get("status") == "promoted"]
     if not promoted:
         return ""
 
-    promoted.sort(key=lambda it: _item_score(it, now_ts), reverse=True)
+    stats = _calc_slot_stats(bucket["items"], max_slots=MAX_PROMOTED_ITEMS)
+    promoted.sort(key=_promoted_sort_key)
     stable_lines: list[str] = []
     recent_lines: list[str] = []
     for it in promoted:
+        slot_num = _parse_slot(it.get("slot"))
+        slot_prefix = f"#{slot_num} " if slot_num is not None else ""
         tag = f"x{it['count']}" + ("·常驻" if it.get("explicit") else "")
-        line = f"- {it['text']}（{tag}）"
+        line = f"- {slot_prefix}{it['text']}（{tag}）"
         if it.get("category") == "recent":
             recent_lines.append(line)
         else:
             stable_lines.append(line)
 
-    parts: list[str] = []
+    parts: list[str] = [
+        f"【小本本槽位】已用 {stats['used']}/{stats['limit']}，剩余空位 {stats['free_count']}（空位：{stats['free_slots_text']}）"
+    ]
     if stable_lines:
         parts.append("【稳定默契、专属梗与习惯】\n" + "\n".join(stable_lines))
     if recent_lines:
@@ -590,17 +728,28 @@ def add_manual_memory(chat_id: str, text: str, category: str = "stable") -> tupl
             sim["count"] = max(PROMOTE_THRESHOLD, int(sim.get("count") or 1) + 1)
             sim["status"] = "promoted"
             sim["explicit"] = True
+            if _parse_slot(sim.get("slot")) is None:
+                sim["slot"] = _alloc_free_slot(bucket["items"])
             sim["last_seen_ts"] = now_ts
             sim["updated_at"] = now_str
+            bucket["items"] = _prune_items(bucket["items"], now_ts, protected_ids={sim["id"]})
+            final_slot = next((it.get("slot") for it in bucket["items"] if it["id"] == sim["id"]), sim.get("slot"))
+            stats = _calc_slot_stats(bucket["items"], max_slots=MAX_PROMOTED_ITEMS)
             store[chat_id] = bucket
             _save_store_unlocked(store)
-            return True, f"这条原本就在小本本里，已帮你更新并加深到 [{sim['id']}]（x{sim['count']}）喵~ (=^･ω･^=)"
+            return (
+                True,
+                f"这条原本就在小本本里，已帮你更新并加深到 #{final_slot} [{sim['id']}]（x{sim['count']}，"
+                f"已用 {stats['used']}/{stats['limit']}，剩余空位 {stats['free_count']}）喵~ (=^･ω･^=)",
+            )
 
         nid = f"m{bucket['next_id']}"
         bucket["next_id"] = int(bucket["next_id"]) + 1
+        alloc_slot = _alloc_free_slot(bucket["items"])
         bucket["items"].append(
             {
                 "id": nid,
+                "slot": alloc_slot,
                 "category": "recent" if category == "recent" else "stable",
                 "text": clean,
                 "count": PROMOTE_THRESHOLD,
@@ -612,15 +761,21 @@ def add_manual_memory(chat_id: str, text: str, category: str = "stable") -> tupl
             }
         )
         bucket["items"] = _prune_items(bucket["items"], now_ts, protected_ids={nid})
+        final_slot = next((it.get("slot") for it in bucket["items"] if it["id"] == nid), alloc_slot)
+        stats = _calc_slot_stats(bucket["items"], max_slots=MAX_PROMOTED_ITEMS)
         store[chat_id] = bucket
         _save_store_unlocked(store)
-    return True, f"好哒，已经牢牢写进小本本 [{nid}] 啦：{clean} (=^･ω･^=)"
+    return (
+        True,
+        f"好哒，已经牢牢写进小本本 #{final_slot} [{nid}] 啦：{clean}（已用 {stats['used']}/{stats['limit']}，"
+        f"剩余空位 {stats['free_count']}）(=^･ω･^=)",
+    )
 
 
 def record_tier1_memory_note(chat_id: str, text: str, category: str = "stable") -> tuple[bool, str]:
     """
     由云端一层一层助手亲自在小本本记下一条真正有价值的长期偏好/习惯/重要约定：
-    - 带相似度去重与频次加深，保护新写条目不被当轮误淘汰；
+    - 带相似度去重、最小空槽复用与频次加深，保护新写条目不被当轮误淘汰；
     - 严控质量，过滤过短或空泛寒暄。
     """
     clean = " ".join((text or "").split()).strip()[:100]
@@ -638,8 +793,11 @@ def record_tier1_memory_note(chat_id: str, text: str, category: str = "stable") 
             sim["text"] = clean
             sim["count"] = max(PROMOTE_THRESHOLD, int(sim.get("count") or 1) + 1)
             sim["status"] = "promoted"
+            if _parse_slot(sim.get("slot")) is None:
+                sim["slot"] = _alloc_free_slot(bucket["items"])
             sim["last_seen_ts"] = now_ts
             sim["updated_at"] = now_str
+            bucket["items"] = _prune_items(bucket["items"], now_ts, protected_ids={sim["id"]})
             store[chat_id] = bucket
             _save_store_unlocked(store)
             return True, str(sim["id"])
@@ -649,6 +807,7 @@ def record_tier1_memory_note(chat_id: str, text: str, category: str = "stable") 
         bucket["items"].append(
             {
                 "id": nid,
+                "slot": _alloc_free_slot(bucket["items"]),
                 "category": "recent" if category == "recent" else "stable",
                 "text": clean,
                 "count": PROMOTE_THRESHOLD,
@@ -666,29 +825,58 @@ def record_tier1_memory_note(chat_id: str, text: str, category: str = "stable") 
 
 
 def delete_memory_item(chat_id: str, item_id: str) -> tuple[bool, str]:
-    target = (item_id or "").strip().lower()
-    if target.isdigit():
-        target = f"m{target}"
+    raw_target = (item_id or "").strip().lower()
+    if not raw_target:
+        return False, "请告诉我编号（如 #3、3 或 m12）喵~ 先发 /mem 看看编号吧。"
     with _MEM_LOCK:
         store, ok = _load_store_unlocked()
         if not ok:
             return False, "小本本读取异常，暂未修改喵~"
         bucket = _normalize_bucket(store.get(chat_id))
-        before = len(bucket["items"])
-        removed_txt = ""
-        kept: list[dict[str, Any]] = []
-        for it in bucket["items"]:
-            if it["id"].lower() == target:
-                removed_txt = it["text"]
-            else:
-                kept.append(it)
-        if len(kept) == before:
-            return False, f"小本本里没找到编号 {target} 喵~ 先发 /mem 看看编号吧。"
-        bucket["items"] = kept
+        items = bucket["items"]
+
+        match_idx: int | None = None
+        if raw_target.startswith("#") and raw_target[1:].isdigit():
+            slot_num = int(raw_target[1:])
+            for idx, it in enumerate(items):
+                if it.get("status") == "promoted" and _parse_slot(it.get("slot")) == slot_num:
+                    match_idx = idx
+                    break
+        elif raw_target.isdigit():
+            slot_num = int(raw_target)
+            for idx, it in enumerate(items):
+                if it.get("status") == "promoted" and _parse_slot(it.get("slot")) == slot_num:
+                    match_idx = idx
+                    break
+            if match_idx is None:
+                fallback_id = f"m{slot_num}"
+                for idx, it in enumerate(items):
+                    if it.get("status") != "promoted" and it["id"].lower() == fallback_id:
+                        match_idx = idx
+                        break
+        else:
+            for idx, it in enumerate(items):
+                if it["id"].lower() == raw_target:
+                    match_idx = idx
+                    break
+
+        if match_idx is None:
+            return False, f"小本本里没找到编号 {raw_target} 喵~ 先发 /mem 看看编号吧。"
+
+        removed = items.pop(match_idx)
+        bucket["items"] = items
         bucket["epoch"] = int(bucket.get("epoch") or 0) + 1
+        stats = _calc_slot_stats(bucket["items"], max_slots=MAX_PROMOTED_ITEMS)
         store[chat_id] = bucket
         _save_store_unlocked(store)
-    return True, f"已经从小本本撕掉 [{target}]：{removed_txt} 啦喵~"
+
+    removed_slot = _parse_slot(removed.get("slot"))
+    label = f"#{removed_slot} [{removed['id']}]" if removed_slot is not None else f"[{removed['id']}]"
+    return (
+        True,
+        f"已经从小本本撕掉 {label}：{removed['text']} 啦喵~ "
+        f"当前已用 {stats['used']}/{stats['limit']}，剩余空位 {stats['free_count']}（空位：{stats['free_slots_text']}）。",
+    )
 
 
 def clear_deepened_memories(chat_id: str) -> str:
@@ -716,31 +904,33 @@ def get_deepened_memory_report(chat_id: str) -> str:
             return "小本本暂时读取失败喵~"
         bucket = _normalize_bucket(store.get(chat_id))
 
-    now_ts = time.time()
     promoted = [it for it in bucket["items"] if it.get("status") == "promoted"]
     candidates = [it for it in bucket["items"] if it.get("status") != "promoted"]
-    promoted.sort(key=lambda it: _item_score(it, now_ts), reverse=True)
+    promoted.sort(key=_promoted_sort_key)
     candidates.sort(key=lambda it: float(it.get("last_seen_ts") or 0.0), reverse=True)
+    stats = _calc_slot_stats(bucket["items"], max_slots=MAX_PROMOTED_ITEMS)
 
     lines = [
         "=== 一层助手的私聊记忆加深小本本 ===",
         f"• 自动加深开关：{'开启' if DEEPEN_ENABLED else '关闭'}（每满 {DEEPEN_EVERY_MSGS} 条消息或说“记住”自动提炼，反复 ≥{PROMOTE_THRESHOLD} 次正式晋升）",
-        f"• 已正式加深：{len(promoted)}/{MAX_PROMOTED_ITEMS} 条 | 观察候选池：{len(candidates)}/{MAX_CANDIDATE_ITEMS} 条",
+        f"• 正式槽位：已用 {stats['used']}/{stats['limit']}，剩余空位 {stats['free_count']}（空位：{stats['free_slots_text']}） | 观察候选池：{len(candidates)}/{MAX_CANDIDATE_ITEMS} 条",
         f"• 上次整理时间：{bucket.get('last_deepen_at') or '尚未触发'}",
         "",
-        "【已正式加深（跨会话常驻记忆）】",
+        "【已正式加深（跨会话常驻记忆，删除后空位自动复用）】",
     ]
     if promoted:
         for it in promoted:
             cat_zh = "近况" if it.get("category") == "recent" else "默契"
             pin_tag = "★" if it.get("explicit") else ""
-            lines.append(f"[{it['id']}] ({cat_zh} x{it['count']}{pin_tag}) {it['text']}")
+            slot_num = _parse_slot(it.get("slot"))
+            slot_str = f"#{slot_num}" if slot_num is not None else "#?"
+            lines.append(f"{slot_str} [{it['id']}] ({cat_zh} x{it['count']}{pin_tag}) {it['text']}")
     else:
         lines.append("（暂无正式加深条目，多聊几轮或发 `/mem add 内容` 试试~）")
 
     if candidates:
         lines.append("")
-        lines.append("【候选观察池（再提一次即自动晋升）】")
+        lines.append("【候选观察池（不占正式槽位，再提一次即自动晋升）】")
         for it in candidates[:10]:
             cat_zh = "近况" if it.get("category") == "recent" else "默契"
             lines.append(f"[{it['id']}] ({cat_zh} x{it['count']}) {it['text']}")
@@ -750,7 +940,7 @@ def get_deepened_memory_report(chat_id: str) -> str:
     lines.extend(
         [
             "",
-            "快捷管理：`/mem add <内容>` 手动记一条 | `/mem del <编号>` 删除 | `/mem run` 立刻整理近期对话 | `/mem clear` 清空小本本",
+            "快捷管理：`/mem add <内容>` 手动记一条 | `/mem del <#槽位或m编号>` 删除并释放空位 | `/mem run` 立刻整理近期对话 | `/mem clear` 清空小本本",
         ]
     )
     return "\n".join(lines)

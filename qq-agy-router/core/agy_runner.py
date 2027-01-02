@@ -1058,6 +1058,55 @@ def extract_json_object(
 
 _OLLAMA_LAST_WARN_TS = 0.0
 _OLLAMA_WARN_LOCK = threading.Lock()
+_FAST_LLM_SANDBOX_DIR = STATE_DIR / "_fast_llm_sandbox"
+
+
+def _call_helium_low_json(
+    system_prompt: str,
+    user_prompt: str,
+    timeout: int = 45,
+) -> dict[str, Any] | None:
+    """用 Antigravity CLI (gemini-helium-low) 在物理零工具隔离沙箱中执行单轮纯 JSON 分类/摘要。"""
+    global _OLLAMA_LAST_WARN_TS
+    model = os.environ.get("AGY_FAST_LLM_MODEL", "gemini-helium-low").strip() or "gemini-helium-low"
+    effort = resolve_model_effort(model, "AGY_FAST_LLM_EFFORT", "low")
+    eff_timeout = max(35, int(timeout))
+
+    combined_prompt = (
+        f"[SYSTEM]\n{system_prompt.strip()}\n"
+        "【硬性要求】你是无状态纯 JSON 处理节点，严禁调用任何工具或读写文件，"
+        "只输出一个合法 JSON 对象，不要附加任何解释或 Markdown 围栏。\n\n"
+        f"[USER]\n{user_prompt.strip()}"
+    )
+    try:
+        try:
+            _FAST_LLM_SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        ok, reply, _ = run_agy_session(
+            prompt=combined_prompt,
+            model=model,
+            effort=effort,
+            workdir=str(_FAST_LLM_SANDBOX_DIR),
+            timeout_sec=eff_timeout,
+            allow_tools=False,
+            isolation="no_tools",
+            sandbox_dir=_FAST_LLM_SANDBOX_DIR,
+        )
+        if not ok:
+            raise RuntimeError((reply or "")[:180])
+        cleaned = re.sub(r"<think>.*?</think>", "", reply or "", flags=re.DOTALL).strip()
+        obj = extract_json_object(cleaned)
+        if isinstance(obj, dict):
+            return obj
+        raise ValueError(f"非 JSON 响应: {cleaned[:160]}")
+    except Exception as exc:
+        now = time.monotonic()
+        with _OLLAMA_WARN_LOCK:
+            if now - _OLLAMA_LAST_WARN_TS >= 30.0:
+                _OLLAMA_LAST_WARN_TS = now
+                print(f"[fast-llm-warn] 调用 {model} 失败（已降级）: {exc}", file=sys.stderr)
+        return None
 
 
 def call_ollama_json(
@@ -1067,8 +1116,12 @@ def call_ollama_json(
     timeout: int = 12,
     num_ctx: int | None = None,
 ) -> dict[str, Any] | None:
-    """公共本地 Ollama JSON 调用（agy_router / group_agent / safety_guard 共用）。"""
+    """公共轻量 JSON 调用（默认走 gemini-helium-low，设 AGY_FAST_LLM_BACKEND=ollama 可切回本地 Ollama）。"""
     global _OLLAMA_LAST_WARN_TS
+    backend = os.environ.get("AGY_FAST_LLM_BACKEND", "helium_low").strip().lower()
+    if backend != "ollama":
+        return _call_helium_low_json(system_prompt, user_prompt, timeout=max(45, int(timeout)))
+
     ollama_url = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
     ollama_model = os.environ.get("OLLAMA_MODEL", "qwen3.5:4b")
     options: dict[str, Any] = {"temperature": 0.0, "num_predict": num_predict}
@@ -1083,7 +1136,7 @@ def call_ollama_json(
         "stream": False,
         "think": False,
         "format": "json",
-        "keep_alive": "5m",
+        "keep_alive": "15s",
         "options": options,
     }
     req = urllib.request.Request(

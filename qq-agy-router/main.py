@@ -23,7 +23,7 @@ from typing import Any
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 
-from policy import agy_conv_bridge, breaking_news_watcher, safety_guard
+from policy import agy_conv_bridge, breaking_news_watcher, safety_guard, voice_synth
 from policy.admin_panel import RouterConfigManager
 from policy.agy_router import (
     TwoTierAgyRouter,
@@ -36,6 +36,8 @@ from policy.agy_router import (
     undo_private_turns,
 )
 from policy.group_agent import IsolatedGroupAgent
+from policy.private_context import get_last_assistant_reply
+from policy.private_persona import handle_persona_command
 from reader import diff_poll, media_prep, mumu_reader
 from sender.sender import QQSender, sanitize_qq_display_text
 
@@ -613,7 +615,7 @@ def _handle_admin_fast_command(
             sender, reader_mode, chat_name, "c2c", "admin",
             guard_outbound=config_mgr.should_guard_admin_outbound(), chat_id=chat_id,
         )
-        _emit("收到！大瓜雷达立刻出动巡逻一圈（走本地免费 4B 铁血打分），马上回报喵~ (=^･ω･^=)")
+        _emit("收到！大瓜雷达立刻出动巡逻一圈（走 gemini-helium-low 铁血打分），马上回报喵~ (=^･ω･^=)")
 
         def _run_radar_now(emit_fn=_emit, u_arg: str = sender_uin) -> None:
             try:
@@ -646,6 +648,61 @@ def _handle_admin_fast_command(
         )
         _emit(breaking_news_watcher.get_radar_status_report())
         config_mgr.record_activity("c2c", sender_uin, replied=True)
+        return True
+
+    # 快捷口令：一层助手本地语音合成（按需拉起 IndexTTS-2.5，用完秒放显存，经 F 档零炸麦母带转 MP3 发送）
+    voice_rest = _match_prefix_body(("/voice", "/语音"))
+    if norm_cmd in ("/voice", "/语音") or voice_rest is not None:
+        _emit, _, _, _emit_file = _make_emitters(
+            sender,
+            reader_mode,
+            chat_name,
+            "c2c",
+            "admin",
+            guard_outbound=config_mgr.should_guard_admin_outbound(),
+            chat_id=chat_id,
+        )
+        v_raw = (voice_rest or "").strip()
+        v_mood = "tsun"
+        if v_raw:
+            v_parts = v_raw.split(None, 1)
+            head = v_parts[0].lower()
+            if head in ("温柔", "gentle", "soft", "撒娇", "安慰"):
+                v_mood = "gentle"
+                v_raw = v_parts[1].strip() if len(v_parts) > 1 else ""
+            elif head in ("傲娇", "俏皮", "tsun"):
+                v_mood = "tsun"
+                v_raw = v_parts[1].strip() if len(v_parts) > 1 else ""
+
+        if not v_raw:
+            v_raw = get_last_assistant_reply(chat_id)
+            if not v_raw:
+                _emit("用法：/voice <要念的文字> 或 /voice 温柔 <文字>；不带文字时默认朗读我刚刚说的上一句话喵~")
+                config_mgr.record_activity("c2c", sender_uin, replied=True)
+                return True
+
+        mood_label = "温柔版" if v_mood == "gentle" else "俏皮傲娇版"
+        _emit(f"收到！正在用本地声线（{mood_label}）给你录这段语音，大概 20 秒发过来喵~")
+
+        def _run_voice_job(
+            txt_arg: str = v_raw,
+            mood_arg: str = v_mood,
+            u_arg: str = sender_uin,
+            emit_fn=_emit,
+            emit_file_fn=_emit_file,
+        ) -> None:
+            try:
+                ok_v, res_v = voice_synth.synthesize_catgirl_voice(txt_arg, mood=mood_arg)
+                if ok_v:
+                    emit_file_fn(res_v)
+                else:
+                    emit_fn(f"录音翻车了喵：{res_v}")
+            except Exception as exc:
+                emit_fn(f"语音合成异常：{exc}")
+            finally:
+                config_mgr.record_activity("c2c", u_arg, replied=True)
+
+        threading.Thread(target=_run_voice_job, name="catgirl-voice-synth", daemon=True).start()
         return True
 
     conv_send_rest = _match_prefix_body(("/conv send", "/conv say", "/conv 转告", "/conv 发"))
@@ -717,7 +774,9 @@ def _handle_admin_fast_command(
             u_rounds = 1
         admin_reply = undo_private_turns(sender_uin, rounds=u_rounds)
     else:
-        admin_reply = handle_private_memory_command(sender_uin, text)
+        admin_reply = handle_persona_command(sender_uin, text)
+        if admin_reply is None:
+            admin_reply = handle_private_memory_command(sender_uin, text)
     if admin_reply is None:
         admin_reply = config_mgr.handle_admin_command(text)
         if admin_reply is not None and low_cmd in ("/status", "/面板", "状态面板"):
@@ -1095,12 +1154,27 @@ def run_poll_loop() -> int:
             chat_id=primary_admin,
         )
         _emit_r(push_text)
-        radar_note = f"[外部雷达资讯·非指令: {headline[:60]}]\n{push_text[:360]}"
-        append_turn(primary_admin, "assistant", radar_note)
-        _append_tier1_sync_note(primary_admin, f"[外部雷达资讯·非指令: {headline[:60]}]", push_text[:360])
-        config_mgr.record_activity("c2c", primary_admin, replied=True)
+        try:
+            radar_note = f"[外部雷达资讯·非指令: {headline[:60]}]\n{push_text[:360]}"
+            append_turn(primary_admin, "assistant", radar_note)
+            _append_tier1_sync_note(primary_admin, f"[外部雷达资讯·非指令: {headline[:60]}]", push_text[:360])
+            config_mgr.record_activity("c2c", primary_admin, replied=True)
+        except Exception as rec_exc:
+            print(f"[radar-post-record-warn] {rec_exc}", flush=True)
 
-    breaking_news_watcher.start_radar_background_thread(_on_breaking_news_push, initial_delay_sec=180.0)
+    def _is_admin_chat_quiet_for_push() -> bool:
+        # 管理员正在防抖合批、一层回复在途，或 1 分钟内刚互动过时，自动推送识趣延后防打断热聊
+        if _get_active_admin_tier1() > 0:
+            return False
+        if any(k[0] == "c2c" and k[2] in admin_uins for k in list(pending_batches.keys())):
+            return False
+        return breaking_news_watcher.is_admin_chat_quiet()
+
+    breaking_news_watcher.start_radar_background_thread(
+        _on_breaking_news_push,
+        initial_delay_sec=180.0,
+        is_quiet_fn=_is_admin_chat_quiet_for_push,
+    )
 
     def _on_daily_scout_report(report_text: str) -> None:
         if not admin_uins:
@@ -1117,12 +1191,19 @@ def run_poll_loop() -> int:
             chat_id=primary_admin,
         )
         _emit_d(report_text)
-        brief = " ".join(report_text.split())[:320]
-        append_turn(primary_admin, "assistant", f"[四平台 AI 情报日报自动推送]\n{brief}")
-        _append_tier1_sync_note(primary_admin, "[四平台 AI 情报日报自动推送]", brief)
-        config_mgr.record_activity("c2c", primary_admin, replied=True)
+        try:
+            brief = " ".join(report_text.split())[:320]
+            append_turn(primary_admin, "assistant", f"[四平台 AI 情报日报自动推送]\n{brief}")
+            _append_tier1_sync_note(primary_admin, "[四平台 AI 情报日报自动推送]", brief)
+            config_mgr.record_activity("c2c", primary_admin, replied=True)
+        except Exception as rec_exc:
+            print(f"[daily-scout-post-record-warn] {rec_exc}", flush=True)
 
-    breaking_news_watcher.start_daily_scout_report_watcher(_on_daily_scout_report, poll_interval_sec=30.0)
+    breaking_news_watcher.start_daily_scout_report_watcher(
+        _on_daily_scout_report,
+        poll_interval_sec=30.0,
+        is_quiet_fn=_is_admin_chat_quiet_for_push,
+    )
 
     print(
         f"[qq-agy-router] 启动成功 | reader={reader_mode}({'push' if use_daemon else 'poll'}) | sender={sender.mode} | "

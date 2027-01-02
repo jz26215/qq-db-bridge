@@ -540,13 +540,12 @@ def get_private_summary_report(chat_id: str) -> str:
         if (TIER1_PERSISTENT_ENABLED and cid)
         else f"• 一层原生连续会话：{'待首条消息建链' if TIER1_PERSISTENT_ENABLED else '已关闭'}"
     )
-    deepened_block = _mem_deepener.render_deepened_memory_block(chat_id)
-    deepened_cnt = sum(1 for ln in deepened_block.splitlines() if ln.startswith("- "))
+    quota = _mem_deepener.get_memory_quota_summary(chat_id)
     return (
         f"=== 大号私聊实时上下文状态 ===\n"
         f"{sess_line}\n"
         f"• 最近原话底仓：{len(history)}/{MAX_CONTEXT_TURNS} 条\n"
-        f"• 自动加深小本本：已晋升 {deepened_cnt} 条（发 /mem 查看与管理）\n"
+        f"• 自动加深小本本：已用 {quota['used']}/{quota['limit']}，剩余空位 {quota['free_count']}（空位：{quota['free_slots_text']}，发 /mem 查看与管理）\n"
         f"• 待浓缩衔接条数：{pending_cnt} 条（满 {SUMMARY_BATCH_MIN} 条自动由本地 qwen3.5:4b 浓缩）\n"
         f"• 实时概括更新时间：{s_ts}\n\n"
         f"【当前实时前情概括】\n{s_txt or '（当前对话尚未超过滑窗，全部都在原话记忆里，暂无需浓缩）'}"
@@ -673,3 +672,18 @@ def undo_private_turns(chat_id: str, rounds: int = 1) -> str:
         f"已撤回最近 {len(removed)} 条对话记录，并重置了远端连续会话防污染（下条消息会自动带着之前剩下的 {remain_cnt} 条干净记录无缝续聊，底卡和小本本全都在）喵~ (=^･ω･^=)\n\n"
         f"【已抹除的内容】\n{preview_block}"
     )
+
+
+def get_last_assistant_reply(chat_id: str) -> str:
+    """获取私聊滑窗中一层助手最近一条有效回复文本（供 /voice 无参朗读使用）。"""
+    with _CONTEXT_LOCK:
+        store, ok_ctx = _load_context_store_checked()
+        if not ok_ctx:
+            return ""
+        history = store.get(chat_id, [])
+        for it in reversed(history):
+            if it.get("role") == "assistant":
+                txt = str(it.get("text") or "").strip()
+                if txt:
+                    return txt
+    return ""
